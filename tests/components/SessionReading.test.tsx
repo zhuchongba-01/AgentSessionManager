@@ -676,4 +676,42 @@ describe("session reading integration", () => {
     );
     expect(turnToMarkdown(hydratedTurn, exportOpts)).toContain("thought-tail");
   });
+
+  it("renders a clean hint instead of a red load error for index-only or missing-file residual ghosts", async () => {
+    setSessionFixtures(
+      [
+        {
+          providerId: "claude",
+          sessionId: "ghost-1",
+          residual: true,
+          title: "Index-only residual ghost",
+          summary: "原始日志文件已移除，仅剩索引残留",
+          sourcePath: "/mock/missing-ghost.jsonl",
+        },
+      ],
+      {},
+    );
+    vi.spyOn(sessionsApi, "streamMessages").mockRejectedValue(
+      new Error("session source not found: /mock/missing-ghost.jsonl"),
+    );
+
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    clients.push(client);
+    render(
+      <QueryClientProvider client={client}>
+        <ThemeProvider defaultTheme="light" storageKey="ghost-test-theme">
+          <SessionManagerPage appId="claude" />
+        </ThemeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(
+      await screen.findByText("原始日志文件已移除，仅剩索引残留"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText("会话读取失败，不能据此判断会话为空。"),
+    ).not.toBeInTheDocument();
+  });
 });

@@ -36,9 +36,9 @@ use super::codex_items::{
 use super::utils::{
     checked_storage_child, collect_files_where, collect_files_where_checked, extract_text,
     is_reparse_or_symlink, is_safe_session_id, parse_timestamp_to_ms, path_basename,
-    quote_sqlite_identifier, read_head_tail_lines, remove_path_if_exists, sqlite_table_names,
-    truncate_summary, FileParseCache, JsonlSpan, LineSpans, MAX_MESSAGES_FILE_BYTES,
-    TITLE_MAX_CHARS,
+    quote_sqlite_identifier, read_head_tail_lines, remove_path_if_exists, sqlite_table_has_column,
+    sqlite_table_names, truncate_summary, FileParseCache, JsonlSpan, LineSpans,
+    MAX_MESSAGES_FILE_BYTES, TITLE_MAX_CHARS,
 };
 
 const PROVIDER_ID: &str = "codex";
@@ -293,20 +293,41 @@ fn reconcile_indexed_rollouts(
     }
 }
 
-fn desktop_catalog_ids() -> Result<HashSet<String>, String> {
+fn local_catalog_where_clause(conn: &Connection) -> Result<String, String> {
+    let mut clauses = Vec::new();
+    if sqlite_table_has_column(conn, "local_thread_catalog", "host_id")? {
+        clauses.push("(host_id IS NULL OR TRIM(host_id) = '' OR LOWER(TRIM(host_id)) = 'local')");
+    }
+    if sqlite_table_has_column(conn, "local_thread_catalog", "source_kind")? {
+        clauses.push("(source_kind IS NULL OR LOWER(TRIM(source_kind)) <> 'chatgpt')");
+    }
+    Ok(clauses.join(" AND "))
+}
+
+fn desktop_catalog_ids_in_config_dir(config_dir: &Path) -> Result<HashSet<String>, String> {
     let mut ids = HashSet::new();
-    for path in codex_desktop_db_paths(&codex_config_dir())? {
+    for path in codex_desktop_db_paths(config_dir)? {
         let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|e| e.to_string())?;
         conn.busy_timeout(Duration::from_secs(2))
             .map_err(|e| e.to_string())?;
-        let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='local_thread_catalog')", [], |row| row.get(0)).map_err(|e| e.to_string())?;
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='local_thread_catalog')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
         if !exists {
             continue;
         }
-        let mut statement = conn
-            .prepare("SELECT thread_id FROM local_thread_catalog")
-            .map_err(|e| e.to_string())?;
+        let filter = local_catalog_where_clause(&conn)?;
+        let sql = if filter.is_empty() {
+            "SELECT thread_id FROM local_thread_catalog".to_string()
+        } else {
+            format!("SELECT thread_id FROM local_thread_catalog WHERE {filter}")
+        };
+        let mut statement = conn.prepare(&sql).map_err(|e| e.to_string())?;
         for row in statement
             .query_map([], |row| row.get::<_, String>(0))
             .map_err(|e| e.to_string())?
@@ -315,6 +336,36 @@ fn desktop_catalog_ids() -> Result<HashSet<String>, String> {
         }
     }
     Ok(ids)
+}
+
+fn desktop_catalog_ids() -> Result<HashSet<String>, String> {
+    desktop_catalog_ids_in_config_dir(&codex_config_dir())
+}
+
+pub(crate) fn is_safe_codex_index_source(source_path: &str) -> bool {
+    source_path
+        .strip_prefix("codex-index:")
+        .is_some_and(is_safe_session_id)
+}
+
+pub(crate) fn is_scan_index_ghost(session_id: &str, source_path: &str) -> bool {
+    if !is_safe_session_id(session_id) {
+        return false;
+    }
+    if source_path == format!("codex-index:{session_id}") {
+        return desktop_catalog_ids().is_ok_and(|ids| ids.contains(session_id));
+    }
+    if !rollout_is_missing(Path::new(source_path)) {
+        return false;
+    }
+    load_indexed_rollouts()
+        .ok()
+        .flatten()
+        .is_some_and(|rollouts| {
+            rollouts.get(session_id).is_some_and(|indexed| {
+                rollout_path_key(Path::new(indexed)) == rollout_path_key(Path::new(source_path))
+            })
+        })
 }
 
 pub fn session_roots() -> Vec<PathBuf> {
@@ -386,6 +437,9 @@ fn load_indexed_rollouts_from_paths(
             .map_err(|e| e.to_string())?;
         for row in rows {
             let (id, source) = row.map_err(|e| e.to_string())?;
+            if source.trim().is_empty() {
+                continue;
+            }
             if let Some(previous) = rollouts.insert(id, source.clone()) {
                 if rollout_path_key(Path::new(&previous)) != rollout_path_key(Path::new(&source)) {
                     return Err("多个 Codex 索引对同一任务指向不同日志，已停止清理".into());
@@ -793,7 +847,16 @@ fn cleanup_desktop_catalog_db(path: &Path, session_ids: &[String]) -> Result<(),
             continue;
         }
         let quoted = quote_sqlite_identifier(table);
-        let sql = format!("DELETE FROM {quoted} WHERE thread_id = ?1");
+        let extra = if table == "local_thread_catalog" {
+            local_catalog_where_clause(&tx)?
+        } else {
+            String::new()
+        };
+        let sql = if extra.is_empty() {
+            format!("DELETE FROM {quoted} WHERE thread_id = ?1")
+        } else {
+            format!("DELETE FROM {quoted} WHERE thread_id = ?1 AND {extra}")
+        };
         for session_id in session_ids {
             let changed = tx
                 .execute(&sql, [session_id.as_str()])
@@ -7940,5 +8003,72 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn desktop_catalog_excludes_chatgpt_cloud_entries_and_cleanup_preserves_them() {
+        let temp = tempdir().expect("tempdir");
+        let sqlite_dir = temp.path().join("sqlite");
+        std::fs::create_dir_all(&sqlite_dir).unwrap();
+        let db_path = sqlite_dir.join("codex.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE local_thread_catalog (
+                host_id TEXT NOT NULL,
+                thread_id TEXT NOT NULL,
+                display_title TEXT,
+                source_kind TEXT,
+                PRIMARY KEY (host_id, thread_id)
+            );
+            CREATE TABLE local_thread_catalog_metadata (
+                id INTEGER PRIMARY KEY,
+                catalog_revision INTEGER NOT NULL
+            );
+            INSERT INTO local_thread_catalog_metadata VALUES (1, 3);
+            INSERT INTO local_thread_catalog VALUES
+                ('local', '01a22c0f-f9a4-7fb2-add4-092e7c00fd32', '审查项目', 'vscode'),
+                ('chatgpt:acct-1:user-1', '69a8767b-056c-8333-8765-2fb6bf9e7a71', '当过兵的美国总统', 'chatgpt'),
+                ('chatgpt:acct-1:user-1', '69b5a764-7fc0-8329-9395-0032419615f6', '问候交流', 'chatgpt');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let ids = desktop_catalog_ids_in_config_dir(temp.path()).unwrap();
+        assert_eq!(
+            ids,
+            HashSet::from(["01a22c0f-f9a4-7fb2-add4-092e7c00fd32".to_string()])
+        );
+
+        // Attempting to clean up both a cloud ID and a local ID removes only the local row.
+        cleanup_desktop_catalog_db(
+            &db_path,
+            &[
+                "69a8767b-056c-8333-8765-2fb6bf9e7a71".to_string(),
+                "01a22c0f-f9a4-7fb2-add4-092e7c00fd32".to_string(),
+            ],
+        )
+        .unwrap();
+
+        let conn = Connection::open(&db_path).unwrap();
+        let remaining: Vec<(String, String)> = conn
+            .prepare("SELECT host_id, thread_id FROM local_thread_catalog ORDER BY thread_id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            remaining,
+            vec![
+                (
+                    "chatgpt:acct-1:user-1".to_string(),
+                    "69a8767b-056c-8333-8765-2fb6bf9e7a71".to_string()
+                ),
+                (
+                    "chatgpt:acct-1:user-1".to_string(),
+                    "69b5a764-7fc0-8329-9395-0032419615f6".to_string()
+                ),
+            ]
+        );
     }
 }

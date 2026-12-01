@@ -416,10 +416,28 @@ fn checked_sqlite_source(
     Ok(Some(kind))
 }
 
+fn checked_codex_index_source(provider_id: &str, source_path: &str) -> Result<bool, String> {
+    if !source_path.starts_with("codex-index:") {
+        return Ok(false);
+    }
+    if provider_id != "codex" {
+        return Err(format!(
+            "会话来源与 Agent 不匹配，已拒绝读取（{provider_id}）：{source_path}"
+        ));
+    }
+    if !codex::is_safe_codex_index_source(source_path) {
+        return Err(format!("无效的 Codex 侧边栏索引引用：{source_path}"));
+    }
+    Ok(true)
+}
+
 pub(crate) fn index_sources(
     provider_id: &str,
     source_path: &str,
 ) -> Option<cache::TranscriptSources> {
+    if source_path.starts_with("codex-index:") {
+        return None;
+    }
     if let Some(kind) = checked_sqlite_source(provider_id, source_path).ok()? {
         return match kind {
             SqliteSourceKind::OpenCode => opencode::sqlite_transcript_sources(source_path),
@@ -440,6 +458,9 @@ pub fn load_transcript(
     provider_id: &str,
     source_path: &str,
 ) -> Result<Arc<cache::Transcript>, String> {
+    if checked_codex_index_source(provider_id, source_path)? {
+        return Ok(Arc::new(cache::Transcript::new(Vec::new())));
+    }
     if let Some(kind) = checked_sqlite_source(provider_id, source_path)? {
         return match kind {
             SqliteSourceKind::OpenCode => match opencode::sqlite_transcript_sources(source_path) {
@@ -526,6 +547,9 @@ pub(crate) fn load_transcript_for_index(
         Ok(Arc::new(cache::Transcript::new(load()?)))
     };
 
+    if checked_codex_index_source(provider_id, source_path)? {
+        return Ok(Arc::new(cache::Transcript::new(Vec::new())));
+    }
     if let Some(kind) = checked_sqlite_source(provider_id, source_path)? {
         return match kind {
             SqliteSourceKind::OpenCode => {
@@ -2295,5 +2319,14 @@ mod tests {
             .is_err());
             assert!(real_wb.exists());
         }
+
+        // Codex index-only ghost source ownership & empty transcript loading
+        let empty = load_transcript("codex", "codex-index:69b5a764-7fc0-8329-9395-0032419615f6")
+            .expect("codex-index ghost should load empty transcript cleanly");
+        assert!(empty.messages.is_empty());
+        assert!(
+            load_transcript("claude", "codex-index:69b5a764-7fc0-8329-9395-0032419615f6").is_err()
+        );
+        assert!(load_transcript("codex", "codex-index:../escape").is_err());
     }
 }

@@ -1828,7 +1828,14 @@ export function SessionDetailPane({
                         <div className="asm-skeleton-line w-11/12" />
                       </div>
                     </div>
-                  ) : messagesError ? (
+                  ) : messagesError &&
+                    !(
+                      (selectedSession.cleanupPending ||
+                        selectedSession.residual) &&
+                      /^session source not found:/i.test(
+                        extractErrorMessage(messagesError),
+                      )
+                    ) ? (
                     <div role="alert" className="asm-error-panel m-6">
                       <p>
                         {t("sessionManager.messagesLoadFailed", {
@@ -1849,13 +1856,24 @@ export function SessionDetailPane({
                         })}
                       </Button>
                     </div>
-                  ) : rows.length === 0 ? (
-                    <div className="flex flex-col items-center justify-center py-12 text-center">
+                  ) : rows.length === 0 || messagesError ? (
+                    <div className="flex flex-col items-center justify-center px-6 py-12 text-center">
                       <MessageSquare className="mb-2 size-8 text-muted-foreground/50" />
-                      <p className="text-sm text-muted-foreground">
-                        {readerViewMode === "changes" && baseMessages.length > 0
-                          ? rt("noChanges")
-                          : t("sessionManager.emptySession")}
+                      <p className="max-w-md text-sm text-muted-foreground">
+                        {selectedSession.sourcePath?.startsWith(
+                          "codex-index:",
+                        ) ||
+                        selectedSession.cleanupPending ||
+                        messagesError
+                          ? selectedSession.summary ||
+                            t("sessionManager.indexOnlyGhostHint", {
+                              defaultValue:
+                                "原始会话日志文件已不存在，当前仅保留残留索引记录；可点击右上角清理。",
+                            })
+                          : readerViewMode === "changes" &&
+                              baseMessages.length > 0
+                            ? rt("noChanges")
+                            : t("sessionManager.emptySession")}
                       </p>
                     </div>
                   ) : (

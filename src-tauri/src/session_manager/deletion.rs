@@ -192,7 +192,9 @@ pub(super) fn resume_index_cleanup(
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return if resume_only {
+            let is_codex_scan_ghost = provider == "codex"
+                && super::providers::codex::is_scan_index_ghost(session, source);
+            return if resume_only && !is_codex_scan_ghost {
                 Err("清理记录已结束或不存在，请重新扫描".into())
             } else {
                 Ok(None)
@@ -1088,7 +1090,10 @@ where
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.to_string()),
     };
-    if existing.is_none() && target.cleanup_pending {
+    let is_scan_ghost = target.source_path.as_deref().is_some_and(|src| {
+        codex::is_safe_codex_index_source(src) || codex::rollout_is_missing(Path::new(src))
+    });
+    if existing.is_none() && target.cleanup_pending && !is_scan_ghost {
         return Err("清理记录已结束，请重新扫描".into());
     }
     let is_new = existing.is_none();
