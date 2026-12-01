@@ -41,6 +41,7 @@
 
   const cbs = new Map();
   let nextId = 1;
+  let indexGeneration = 0;
   const now = Date.now();
 
   function createInitialSessions() {
@@ -825,6 +826,9 @@
           return { ...item, success: true, warnings: [] };
         });
       }
+      if (cmd === "get_session_index_generation") {
+        return indexGeneration;
+      }
       if (cmd === "sync_session_index") {
         return { running: false, processed: sessions.length, total: sessions.length };
       }
@@ -914,39 +918,34 @@
       }
       if (cmd === "get_session_block_content") {
         const ptr = args.contentRef?.pointer || "";
+        const replyBlock = (text) => ({
+          text,
+          totalLen: Array.from(text).length,
+          truncated: false,
+        });
         if (ptr === "/claude/diff") {
-          return {
-            text: "diff --git a/src/auth/jwt.ts b/src/auth/jwt.ts\n--- a/src/auth/jwt.ts\n+++ b/src/auth/jwt.ts\n@@ -46,3 +46,6 @@\n-const key = jwksCache.get(header.kid);\n-if (!key) throw new UnauthorizedError('unknown kid');\n+let key = jwksCache.get(header.kid);\n+if (!key) {\n+  await refreshJwks({ force: true });\n+  key = jwksCache.get(header.kid);\n+}\n",
-            totalLen: 260,
-            truncated: false,
-          };
+          return replyBlock(
+            "diff --git a/src/auth/jwt.ts b/src/auth/jwt.ts\n--- a/src/auth/jwt.ts\n+++ b/src/auth/jwt.ts\n@@ -46,3 +46,6 @@\n-const key = jwksCache.get(header.kid);\n-if (!key) throw new UnauthorizedError('unknown kid');\n+let key = jwksCache.get(header.kid);\n+if (!key) {\n+  await refreshJwks({ force: true });\n+  key = jwksCache.get(header.kid);\n+}\n"
+          );
         }
         if (ptr === "/codex/diff") {
-          return {
-            text: "*** Begin Patch\n*** Update File: E:/workspace/session-hub/src-tauri/src/session_manager/search_index.rs\n@@ -81,4 +81,7 @@\n-const INDEX_VERSION: i32 = 1;\n-for msg in &transcript.messages {\n+const INDEX_VERSION: i32 = 2;\n+for msg in transcript.messages.iter().filter(|m| !m.injected) {\n+    let body = extract_text_blocks_only(msg);\n+    if body.is_empty() { continue; }\n*** End Patch\n",
-            totalLen: 340,
-            truncated: false,
-          };
+          return replyBlock(
+            "*** Begin Patch\n*** Update File: E:/workspace/session-hub/src-tauri/src/session_manager/search_index.rs\n@@ -81,4 +81,7 @@\n-const INDEX_VERSION: i32 = 1;\n-for msg in &transcript.messages {\n+const INDEX_VERSION: i32 = 2;\n+for msg in transcript.messages.iter().filter(|m| !m.injected) {\n+    let body = extract_text_blocks_only(msg);\n+    if body.is_empty() { continue; }\n*** End Patch\n"
+          );
         }
         if (ptr === "/generic/diff") {
-          return {
-            text: "diff --git a/src/handler.ts b/src/handler.ts\n--- a/src/handler.ts\n+++ b/src/handler.ts\n@@ -16,2 +16,4 @@\n-export const ready = false;\n+export const ready = true;\n+export const checkedAt = Date.now();\n+export const version = '1.8.1';\n",
-            totalLen: 210,
-            truncated: false,
-          };
+          return replyBlock(
+            "diff --git a/src/handler.ts b/src/handler.ts\n--- a/src/handler.ts\n+++ b/src/handler.ts\n@@ -16,2 +16,4 @@\n-export const ready = false;\n+export const ready = true;\n+export const checkedAt = Date.now();\n+export const version = '1.8.5';\n"
+          );
         }
         if (ptr === "/codex/thinking") {
-          return {
-            text: "完整推理链（Codex）：\n1. 旧版 FTS5 将整条消息原文写入 trigram 表，导致大型 tool_result JSON 与注入的 AGENTS.md 占用了超过 70% 的索引体积。\n2. 将 PRAGMA user_version 提升至 INDEX_VERSION = 2，在打开索引库时若版本不一致自动 DROP 并重建虚拟表。\n3. 索引器严格跳过 msg.injected，且仅拼接 SessionBlock::Text，使跨会话正文搜索既快又准。",
-            totalLen: 238,
-            truncated: false,
-          };
+          return replyBlock(
+            "完整推理链（Codex）：\n1. 旧版 FTS5 将整条消息原文写入 trigram 表，导致大型 tool_result JSON 与注入的 AGENTS.md 占用了超过 70% 的索引体积。\n2. 将 PRAGMA user_version 提升至 INDEX_VERSION = 2，在打开索引库时若版本不一致自动 DROP 并重建虚拟表。\n3. 索引器严格跳过 msg.injected，且仅拼接 SessionBlock::Text，使跨会话正文搜索既快又准。"
+          );
         }
-        return {
-          text: "完整思考链（Claude Code）：\n1. 签发服务每 24 小时轮换一次 RSA/Ed25519 密钥对（新 kid=kid-2026-11）。\n2. 边缘网关虽然缓存了 JWKS（TTL=15m），但 jwt.ts 第 48 行遇到本地未知 kid 时直接抛出了 401，没有触发回源拉取。\n3. 在未知 kid 分支调用带 inflightRefresh 单飞锁与 5s 冷却窗口的 refreshJwks({ force: true })，即可彻底消除轮换窗口期的偶发 401，同时防止恶意伪造随机 kid 击穿上游。",
-          totalLen: 256,
-          truncated: false,
-        };
+        return replyBlock(
+          "完整思考链（Claude Code）：\n1. 签发服务每 24 小时轮换一次 RSA/Ed25519 密钥对（新 kid=kid-2026-11）。\n2. 边缘网关虽然缓存了 JWKS（TTL=15m），但 jwt.ts 第 48 行遇到本地未知 kid 时直接抛出了 401，没有触发回源拉取。\n3. 在未知 kid 分支调用带 inflightRefresh 单飞锁与 5s 冷却窗口的 refreshJwks({ force: true })，即可彻底消除轮换窗口期的偶发 401，同时防止恶意伪造随机 kid 击穿上游。"
+        );
       }
       return null;
     },
