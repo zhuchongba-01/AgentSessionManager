@@ -935,7 +935,7 @@
         }
         if (ptr === "/generic/diff") {
           return replyBlock(
-            "diff --git a/src/handler.ts b/src/handler.ts\n--- a/src/handler.ts\n+++ b/src/handler.ts\n@@ -16,2 +16,4 @@\n-export const ready = false;\n+export const ready = true;\n+export const checkedAt = Date.now();\n+export const version = '1.8.5';\n"
+            "diff --git a/src/handler.ts b/src/handler.ts\n--- a/src/handler.ts\n+++ b/src/handler.ts\n@@ -16,2 +16,4 @@\n-export const ready = false;\n+export const ready = true;\n+export const checkedAt = Date.now();\n+export const version = '1.8.6';\n"
           );
         }
         if (ptr === "/codex/thinking") {
