@@ -1341,12 +1341,14 @@ mod tests {
                 session_id: "session-parent".into(),
                 source_path: parent.to_string_lossy().into_owned(),
                 include_project: false,
+                resume_only: false,
             },
             DeleteSessionRequest {
                 provider_id: PROVIDER_ID.into(),
                 session_id: "session-child".into(),
                 source_path: child.to_string_lossy().into_owned(),
                 include_project: false,
+                resume_only: false,
             },
         ];
         assert_eq!(
@@ -2056,12 +2058,14 @@ mod tests {
                 session_id: "parent-id".into(),
                 source_path: parent.to_string_lossy().into_owned(),
                 include_project: false,
+                resume_only: false,
             },
             DeleteSessionRequest {
                 provider_id: PROVIDER_ID.into(),
                 session_id: "child-case-id".into(),
                 source_path: child_case.to_string_lossy().into_owned(),
                 include_project: false,
+                resume_only: false,
             },
         ];
         assert_eq!(

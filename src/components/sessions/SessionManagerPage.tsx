@@ -35,6 +35,7 @@ import { useTheme } from "@/components/theme-provider";
 import { AppLaunchSplash, useAppLaunchSplash } from "./AppLaunchSplash";
 import { AppTitleBar } from "./AppTitleBar";
 import { SessionListSidebar } from "./SessionListSidebar";
+import type { SessionLocateRequest } from "./SessionRows";
 import {
   SessionDetailPane,
   type PendingSnippetJump,
@@ -215,6 +216,8 @@ export function SessionManagerPage({ appId }: { appId: string }) {
     appId as ProviderFilter,
   );
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const [locateRequest, setLocateRequest] =
+    useState<SessionLocateRequest | null>(null);
   const [pendingJumpTarget, setPendingJumpTarget] =
     useState<PendingSnippetJump | null>(null);
   const [listViewMode, setListViewMode] = useState<SessionListViewMode>(
@@ -720,6 +723,7 @@ export function SessionManagerPage({ appId }: { appId: string }) {
           t("sessionManager.copyFailed", { defaultValue: "复制失败" }),
         );
       }
+      return ok;
     },
     [t],
   );
@@ -737,8 +741,8 @@ export function SessionManagerPage({ appId }: { appId: string }) {
   );
 
   const handleCopyCode = useCallback(
-    (code: string) => {
-      return handleCopy(
+    async (code: string) => {
+      await handleCopy(
         code,
         t("sessionManager.codeCopied", {
           defaultValue: "已复制代码片段",
@@ -1069,7 +1073,7 @@ export function SessionManagerPage({ appId }: { appId: string }) {
   }, [allGroupsExpanded, groupedSessions]);
 
   const handleLocateSelectedSession = useCallback(() => {
-    if (!selectedSession) return;
+    if (!selectedSession || !selectedKey) return;
     if (listViewMode === "grouped") {
       const directoryKey = getSessionDirectoryGroupKey(
         selectedSession.providerId,
@@ -1090,13 +1094,19 @@ export function SessionManagerPage({ appId }: { appId: string }) {
         return next;
       });
     }
-    requestAnimationFrame(() => {
-      const selectedEl = document.querySelector<HTMLElement>(
-        ".asm-list .asm-session-item.is-selected",
-      );
-      selectedEl?.scrollIntoView?.({ block: "center", behavior: "smooth" });
-    });
-  }, [listViewMode, selectedSession]);
+    const request: SessionLocateRequest = {
+      key: selectedKey,
+      onLocated: () =>
+        setLocateRequest((current) => (current === request ? null : current)),
+    };
+    setLocateRequest(request);
+  }, [listViewMode, selectedKey, selectedSession]);
+
+  useEffect(() => {
+    if (locateRequest && locateRequest.key !== selectedKey) {
+      setLocateRequest(null);
+    }
+  }, [locateRequest, selectedKey]);
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -1311,6 +1321,7 @@ export function SessionManagerPage({ appId }: { appId: string }) {
                 isSearching={isSearching}
                 contentSearchEnabled={contentSearch.enabled}
                 onContentSearchEnabledChange={contentSearch.setEnabled}
+                isClearingContentIndex={contentSearch.isClearing}
                 contentHits={contentSearch.hits}
                 contentIndexStatus={contentSearch.status}
                 isContentSearching={contentSearch.isSearching}
@@ -1333,6 +1344,7 @@ export function SessionManagerPage({ appId }: { appId: string }) {
                 onToggleSessionChecked={toggleSessionChecked}
                 onToggleSessionGroupChecked={toggleSessionGroupChecked}
                 onLocateSelectedSession={handleLocateSelectedSession}
+                locateRequest={locateRequest}
                 updatedAtLabel={updatedAtLabel}
                 providerCount={providerCount}
               />
@@ -1377,7 +1389,7 @@ export function SessionManagerPage({ appId }: { appId: string }) {
                 onToggleSelectAll={handleToggleSelectAll}
                 onBatchDelete={openBatchDeleteDialog}
                 onSingleDelete={handleSingleDelete}
-                onCopy={(text, message) => void handleCopy(text, message)}
+                onCopy={handleCopy}
                 onCopyMessage={handleCopyMessage}
                 onCopyCode={handleCopyCode}
                 onOpenUrl={handleOpenUrl}

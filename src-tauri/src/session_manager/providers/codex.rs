@@ -4126,6 +4126,7 @@ fn is_image_wrapper(text: &str) -> bool {
         || (text.starts_with("<image ") && text.ends_with('>') && !text.contains('\n'))
 }
 
+#[cfg(test)]
 pub fn validate_delete(path: &Path, session_id: &str) -> Result<(), String> {
     deletion_paths(path, session_id).map(|_| ())
 }
@@ -4226,6 +4227,7 @@ fn deletion_order_with_descriptors(
     order
 }
 
+#[cfg(test)]
 fn deletion_paths(path: &Path, session_id: &str) -> Result<Vec<PathBuf>, String> {
     deletion_paths_with_descriptors(
         path,
@@ -4335,6 +4337,23 @@ pub(crate) struct DeletionPlan {
     next_unit: usize,
 }
 
+impl DeletionPlan {
+    pub(crate) fn deletion_paths(&self) -> impl Iterator<Item = &Path> {
+        self.units.iter().map(|unit| unit.path.as_path())
+    }
+
+    pub(crate) fn native_complete(&self) -> bool {
+        self.index_done && self.next_unit == self.units.len()
+    }
+
+    pub(crate) fn provably_incomplete(&self) -> bool {
+        // The index checkpoint precedes file removal, and each removed unit
+        // must be checkpointed before the next removal can start.
+        (!self.index_done && !self.units.is_empty())
+            || self.units.len().saturating_sub(self.next_unit) > 1
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct DeletionUnit {
     root: PathBuf,
@@ -4342,24 +4361,6 @@ struct DeletionUnit {
     session_id: String,
     rollout_id: String,
     fingerprint: (u64, u64),
-}
-
-fn deletion_fingerprint(path: &Path) -> Result<(u64, u64), String> {
-    let mut file = File::open(path).map_err(|e| e.to_string())?;
-    let mut hash = 0xcbf29ce484222325u64;
-    let mut length = 0u64;
-    let mut buffer = [0u8; 65536];
-    loop {
-        let count = file.read(&mut buffer).map_err(|e| e.to_string())?;
-        if count == 0 {
-            break;
-        }
-        length += count as u64;
-        for byte in &buffer[..count] {
-            hash = (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3);
-        }
-    }
-    Ok((length, hash))
 }
 
 // Missing roots still have an identity: resolve their nearest existing ancestor
@@ -4481,7 +4482,7 @@ pub(crate) fn prepare_deletion_plan(
                 path: canonical.clone(),
                 session_id: descriptor.session_id,
                 rollout_id: descriptor.rollout_id,
-                fingerprint: deletion_fingerprint(&canonical)?,
+                fingerprint: super::utils::deletion_fingerprint(&canonical)?,
             });
         }
     }
@@ -4581,7 +4582,7 @@ fn validate_deletion_plan_with_descriptors(
         let descriptor = read_rollout_descriptor(&unit.path)?;
         if descriptor.session_id != unit.session_id
             || descriptor.rollout_id != unit.rollout_id
-            || deletion_fingerprint(&unit.path)? != unit.fingerprint
+            || super::utils::deletion_fingerprint(&unit.path)? != unit.fingerprint
         {
             return Err("Codex saved file identity changed; stopped cleanup".into());
         }
@@ -6091,6 +6092,7 @@ mod tests {
             session_id: id.into(),
             source_path: path.to_string_lossy().into_owned(),
             include_project: false,
+            resume_only: false,
         });
         let descriptors = rollout_descriptors_in_roots(&parent, vec![temp.path().to_path_buf()]);
         let order = deletion_order_with_descriptors(&requests, &descriptors);

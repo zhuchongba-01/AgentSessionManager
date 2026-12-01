@@ -46,9 +46,36 @@ export function useSessionDeletion({
   const queryClient = useQueryClient();
   const deleteSessionMutation = useDeleteSessionMutation();
 
-  const [deleteTargets, setDeleteTargets] = useState<SessionMeta[] | null>(
-    null,
-  );
+  const [requestedDeleteTargets, setDeleteTargets] = useState<
+    SessionMeta[] | null
+  >(null);
+  const deleteTargets = useMemo(() => {
+    if (!requestedDeleteTargets) return null;
+    const latest = new Map(
+      sessions.map((session) => [getSessionKey(session), session]),
+    );
+    return requestedDeleteTargets.map((target) => {
+      const current = latest.get(getSessionKey(target));
+      if (!current) return target;
+      return target.cleanupPending && !current.cleanupPending
+        ? { ...current, cleanupPending: true }
+        : current;
+    });
+  }, [requestedDeleteTargets, sessions]);
+
+  useEffect(() => {
+    if (
+      deleteTargets?.some(
+        (target, index) =>
+          target.cleanupPending &&
+          !requestedDeleteTargets?.[index]?.cleanupPending,
+      )
+    ) {
+      // Once an open confirmation has become a retry, losing the row cannot
+      // turn it back into a fresh deletion.
+      setDeleteTargets(deleteTargets);
+    }
+  }, [deleteTargets, requestedDeleteTargets]);
   // 删除确认框里的两个勾选项状态。勾选状态由页面持有（ConfirmDialog 受控），
   // 这样每次打开删除框时都能明确地重置，而不是靠副作用猜测。
   const [deleteWithChildren, setDeleteWithChildren] = useState(true);
@@ -81,7 +108,15 @@ export function useSessionDeletion({
 
   // 核对绑定精确目标集合；级联范围或扫描结果改变时旧核对立即失效。
   const deleteScope = useMemo(
-    () => JSON.stringify(plannedDeleteTargets.map(getSessionKey).sort()),
+    () =>
+      JSON.stringify(
+        plannedDeleteTargets
+          .map((target) => [
+            getSessionKey(target),
+            Boolean(target.cleanupPending),
+          ])
+          .sort(),
+      ),
     [plannedDeleteTargets],
   );
   const deleteAcknowledged = acknowledgedDeleteScope === deleteScope;
@@ -271,6 +306,7 @@ export function useSessionDeletion({
           sessionId: target.sessionId,
           sourcePath: target.sourcePath!,
           includeProject: false,
+          ...(target.cleanupPending && { resumeOnly: true }),
         });
         setDeleteTargets(null);
         setSelectedSessionKeys((current) => {
@@ -279,14 +315,18 @@ export function useSessionDeletion({
           return next;
         });
       } catch (error) {
+        setDeleteWithChildren(false);
         // mutation 的 onError 已提示原因；但对话框不能就此消失——否则用户
         // 既看不到失败的是哪一条，也没有重试入口。保留对话框与选择状态。
         toast.error(
-          t("sessionManager.deleteFailedRetry", {
-            defaultValue:
-              "删除失败，会话仍在列表中。请先退出对应 Agent 后重试。",
-            error: extractErrorMessage(error),
-          }),
+          target.cleanupPending
+            ? extractErrorMessage(error) ||
+                t("sessionManager.cleanupRetryFailed")
+            : t("sessionManager.deleteFailedRetry", {
+                defaultValue:
+                  "删除失败，会话仍在列表中。请先退出对应 Agent 后重试。",
+                error: extractErrorMessage(error),
+              }),
         );
       }
       return;
@@ -299,6 +339,7 @@ export function useSessionDeletion({
           providerId: session.providerId,
           sessionId: session.sessionId,
           sourcePath: session.sourcePath!,
+          ...(session.cleanupPending && { resumeOnly: true }),
         })),
       );
 
@@ -362,40 +403,20 @@ export function useSessionDeletion({
       if (failedResults.length === 0) {
         setDeleteTargets(null);
       } else {
-        const failedKeySet = new Set(
-          failedResults.map(
-            (result) =>
-              `${result.providerId}:${result.sessionId}:${result.sourcePath ?? ""}`,
-          ),
+        const failures = new Map(
+          failedResults.map((result) => [getSessionKey(result), result]),
         );
-        const remainingSessions = sessions.filter(
-          (session) => !deletedKeySet.has(getSessionKey(session)),
-        );
-        const remainingRoots = deleteTargets.filter(
-          (session) => !deletedKeySet.has(getSessionKey(session)),
-        );
-        const coveredByRemainingRoots = new Set(
-          [
-            ...remainingRoots,
-            ...(deleteWithChildren
-              ? collectSessionDescendants(remainingSessions, remainingRoots)
-              : []),
-          ].map(getSessionKey),
-        );
-        const extraFailedTargets = targets.filter(
-          (session) =>
-            failedKeySet.has(getSessionKey(session)) &&
-            !coveredByRemainingRoots.has(getSessionKey(session)),
-        );
-        const nextTargets = [...remainingRoots, ...extraFailedTargets];
-        setDeleteTargets(
-          nextTargets.length > 0
-            ? nextTargets
-            : targets.filter((session) =>
-                failedKeySet.has(getSessionKey(session)),
-              ),
-        );
-
+        const remaining = targets.flatMap((session) => {
+          const failure = failures.get(getSessionKey(session));
+          if (!failure) return [];
+          return [
+            failure.cleanupPending
+              ? { ...session, cleanupPending: true }
+              : session,
+          ];
+        });
+        setDeleteWithChildren(false);
+        setDeleteTargets(remaining.length ? remaining : null);
         // 逐条列出失败对象，而不是只报数量 + 第一条：混合结果下用户必须能
         // 看出哪几条没删掉、为什么。
         toast.error(
@@ -410,6 +431,8 @@ export function useSessionDeletion({
         );
       }
     } catch (error) {
+      setDeleteWithChildren(false);
+      setDeleteTargets(targets);
       toast.error(
         extractErrorMessage(error) ||
           t("sessionManager.batchDeleteRequestFailed", {
@@ -425,17 +448,17 @@ export function useSessionDeletion({
     deleteAcknowledged,
     deleteSessionMutation,
     deleteTargets,
-    deleteWithChildren,
     isDeleting,
     plannedDeleteTargets,
     queryClient,
-    sessions,
     setSelectedSessionKeys,
     t,
   ]);
 
-  const dialogTitle =
-    deleteTargets && deleteTargets.length > 1
+  const resuming = deleteTargets?.every((target) => target.cleanupPending);
+  const dialogTitle = resuming
+    ? t("sessionManager.continueCleanup")
+    : deleteTargets && deleteTargets.length > 1
       ? t("sessionManager.batchDeleteConfirmTitle", {
           defaultValue: "批量删除会话",
         })
@@ -443,8 +466,9 @@ export function useSessionDeletion({
           defaultValue: "删除会话",
         });
 
-  const dialogMessage =
-    deleteTargets && deleteTargets.length > 1
+  const dialogMessage = resuming
+    ? t("sessionManager.resumeCleanupMessage")
+    : deleteTargets && deleteTargets.length > 1
       ? deleteWithChildren && deleteDescendants.length > 0
         ? t("sessionManager.batchDeleteWithChildrenMessage", {
             defaultValue:
@@ -473,8 +497,9 @@ export function useSessionDeletion({
             })
         : "";
 
-  const dialogConfirmText =
-    deleteTargets && deleteTargets.length > 1
+  const dialogConfirmText = resuming
+    ? t("sessionManager.continueCleanup")
+    : deleteTargets && deleteTargets.length > 1
       ? t("sessionManager.batchDeleteConfirmAction", {
           defaultValue: "删除所选会话",
         })

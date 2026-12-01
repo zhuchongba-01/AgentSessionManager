@@ -1195,6 +1195,12 @@ body {
   color: hsl(var(--primary));
 }
 
+.asm-detail-tool:disabled,
+.asm-detail-icon-tool:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
 .asm-detail-icon-tool.is-active,
 .asm-detail-tool[aria-pressed="true"] {
   border-color: hsl(var(--primary) / 0.32);
@@ -1880,6 +1886,11 @@ html.dark {
   border-color: hsl(var(--primary) / 0.35);
   background: hsl(var(--card));
   color: hsl(var(--foreground));
+}
+
+.asm-search .asm-content-search-toggle:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
 }
 
 .asm-search .asm-content-search-toggle.is-active {

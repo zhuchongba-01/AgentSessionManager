@@ -8,6 +8,7 @@ import { AGENT_READER_STYLES, type AgentReaderStyle } from "./agentStyles";
 export interface ReaderContextValue {
   providerId?: string;
   sourcePath?: string;
+  sessionScope?: string;
   /** 会话项目目录：路径显示为相对路径 */
   projectDir?: string;
   style: AgentReaderStyle;
@@ -15,7 +16,7 @@ export interface ReaderContextValue {
   appName: string;
   /** 当前高亮词：查找框打开时是查找词，否则是列表搜索词 */
   searchQuery?: string;
-  onCopy: (text: string, message: string) => void;
+  onCopy: (text: string, message: string) => boolean | Promise<boolean>;
   onOpenUrl?: (url: string) => void;
   onRevealPath?: (path: string) => void;
 }
@@ -23,7 +24,7 @@ export interface ReaderContextValue {
 export const ReaderContext = createContext<ReaderContextValue>({
   style: AGENT_READER_STYLES.generic,
   appName: "",
-  onCopy: () => undefined,
+  onCopy: () => false,
 });
 
 export const useReaderContext = () => useContext(ReaderContext);

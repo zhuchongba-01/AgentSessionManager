@@ -146,11 +146,17 @@ async fn get_session_block_content(
     #[allow(non_snake_case)] contentRef: session_manager::model::ContentRef,
     offset: Option<u32>,
     limit: Option<u32>,
+    snapshot: Option<session_manager::model::BlockTextSnapshot>,
 ) -> Result<session_manager::content::BlockContent, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let source = session_manager::content::validate_source(&providerId, &sourcePath)?;
         let full = session_manager::content::resolve_content_ref(&source, &contentRef)?;
-        Ok(session_manager::content::paginate(&full, offset, limit))
+        match snapshot.as_ref() {
+            Some(snapshot) => {
+                session_manager::content::paginate_snapshot(&full, snapshot, offset, limit)
+            }
+            None => Ok(session_manager::content::paginate(&full, offset, limit)),
+        }
     })
     .await
     .map_err(|error| format!("读取内容块失败：{error}"))?
@@ -193,6 +199,7 @@ async fn delete_session(
     #[allow(non_snake_case)] sessionId: String,
     #[allow(non_snake_case)] sourcePath: String,
     #[allow(non_snake_case)] includeProject: Option<bool>,
+    #[allow(non_snake_case)] resumeOnly: Option<bool>,
 ) -> Result<session_manager::DeleteSessionReply, String> {
     tauri::async_runtime::spawn_blocking(move || {
         session_manager::delete_session_checked(
@@ -200,6 +207,7 @@ async fn delete_session(
             &sessionId,
             &sourcePath,
             includeProject.unwrap_or(false),
+            resumeOnly.unwrap_or(false),
         )
     })
     .await
@@ -224,13 +232,22 @@ async fn get_pi_session_discovery(
 }
 
 #[tauri::command]
+fn get_session_index_generation() -> u64 {
+    session_manager::search_index::index_generation()
+}
+
+#[tauri::command]
 async fn sync_session_index(
     app: tauri::AppHandle,
+    generation: u64,
 ) -> Result<session_manager::search_index::IndexStatus, String> {
     use tauri::Emitter;
     tauri::async_runtime::spawn_blocking(move || {
-        session_manager::search_index::sync_index(|status| {
-            let _ = app.emit("session-index-status", status);
+        session_manager::search_index::sync_index(generation, |status| {
+            let _ = app.emit(
+                "session-index-status",
+                serde_json::json!({ "generation": generation, "status": status }),
+            );
         })
     })
     .await
@@ -535,6 +552,7 @@ pub fn run() {
             delete_session,
             delete_sessions,
             get_pi_session_discovery,
+            get_session_index_generation,
             sync_session_index,
             search_session_content,
             cancel_session_content_search,

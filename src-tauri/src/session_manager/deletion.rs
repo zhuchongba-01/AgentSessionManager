@@ -1,6 +1,6 @@
 //! Durable, idempotent deletion bookkeeping. Pending operations remain visible
 //! even when an Agent's primary record has already disappeared.
-use super::{DeleteSessionReply, SessionMeta};
+use super::{providers::gemini, DeleteSessionReply, SessionMeta};
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
@@ -9,14 +9,35 @@ use std::{
 
 pub static DELETE_LOCK: Mutex<()> = Mutex::new(());
 
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CleanupPhase {
+    #[default]
+    Legacy,
+    Native,
+    NativeInProgress,
+    IndexBeforeNative,
+    IndexOnly,
+}
+
 #[derive(Serialize, Deserialize)]
 struct PendingDeletion {
+    #[serde(default)]
+    phase: CleanupPhase,
     targets: Vec<SessionMeta>,
     #[serde(default)]
     codex_plan: Option<super::providers::codex::DeletionPlan>,
     #[serde(default)]
     last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    index_cleanup_sources: IndexSources,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    next_native_target: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gemini_files: Option<Vec<gemini::DeletionFile>>,
 }
+
+type IndexSources = Vec<(String, String)>;
 
 const KNOWN_PROVIDERS: &[&str] = &[
     "codex",
@@ -34,29 +55,167 @@ const KNOWN_PROVIDERS: &[&str] = &[
     "openclaw",
 ];
 
+#[cfg(test)]
+thread_local! {
+    static TEST_JOURNAL_DIRECTORY: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
 fn directory() -> Result<PathBuf, String> {
+    #[cfg(test)]
+    if let Some(path) = TEST_JOURNAL_DIRECTORY.with(|dir| dir.borrow().clone()) {
+        return Ok(path);
+    }
     dirs::data_local_dir()
         .map(|p| p.join("AgentSessionManager").join("pending-deletions"))
         .ok_or_else(|| "无法定位清理任务记录目录".into())
 }
 
 fn operation_path(target: &SessionMeta) -> Result<PathBuf, String> {
-    let mut hash = 0xcbf29ce484222325u64;
-    for part in [
-        target.provider_id.as_str(),
-        target.session_id.as_str(),
+    operation_path_for(
+        &target.provider_id,
+        &target.session_id,
         target.source_path.as_deref().unwrap_or(""),
-    ] {
+    )
+}
+
+fn operation_path_for(provider: &str, session: &str, source: &str) -> Result<PathBuf, String> {
+    let mut hash = 0xcbf29ce484222325u64;
+    for part in [provider, session, source] {
         for byte in part.as_bytes().iter().copied().chain(std::iter::once(0)) {
             hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
         }
     }
     let dir = directory()?;
     let legacy = dir.join(format!("{hash:016x}.json"));
-    if legacy.exists() || !KNOWN_PROVIDERS.contains(&target.provider_id.as_str()) {
+    if legacy.exists() || !KNOWN_PROVIDERS.contains(&provider) {
         return Ok(legacy);
     }
-    Ok(dir.join(format!("{}-{hash:016x}.json", target.provider_id)))
+    Ok(dir.join(format!("{provider}-{hash:016x}.json")))
+}
+
+impl PendingDeletion {
+    fn needs_index_cleanup(&self) -> bool {
+        matches!(
+            self.phase,
+            CleanupPhase::IndexOnly | CleanupPhase::IndexBeforeNative
+        ) || !self.index_cleanup_sources.is_empty()
+    }
+
+    fn check_native_outcome(&self) -> Result<(), String> {
+        let is_codex = self
+            .targets
+            .first()
+            .is_some_and(|target| target.provider_id == "codex");
+        let has_native_checkpoint = match self.phase {
+            CleanupPhase::Native => self.next_native_target.is_some() || self.codex_plan.is_some(),
+            CleanupPhase::NativeInProgress => {
+                self.next_native_target.is_some()
+                    || self
+                        .codex_plan
+                        .as_ref()
+                        .is_some_and(|plan| plan.provably_incomplete())
+            }
+            CleanupPhase::Legacy => {
+                !is_codex
+                    || self
+                        .codex_plan
+                        .as_ref()
+                        .is_some_and(|plan| plan.provably_incomplete())
+            }
+            _ => false,
+        };
+        if !has_native_checkpoint {
+            return Err(
+                "原生清理中断或使用旧版记录，无法确认完成状态。请核对原始会话及清理记录后再处理。"
+                    .into(),
+            );
+        }
+        if self
+            .targets
+            .first()
+            .is_some_and(|target| target.provider_id == "gemini")
+            && self.phase != CleanupPhase::Legacy
+            && self.gemini_files.is_none()
+        {
+            return Err("Gemini 记录缺少逐文件清理进度，请核对原始会话及清理记录".into());
+        }
+        Ok(())
+    }
+
+    fn pending_message(&self) -> Option<String> {
+        if self.needs_index_cleanup()
+            || self
+                .codex_plan
+                .as_ref()
+                .is_some_and(|plan| plan.native_complete())
+        {
+            return self.last_error.clone();
+        }
+        self.check_native_outcome()
+            .err()
+            .or_else(|| self.last_error.clone())
+    }
+
+    fn checkpoint_completed_codex_index(&mut self, path: &Path) -> Result<(), String> {
+        if self.needs_index_cleanup() {
+            return Ok(());
+        }
+        let Some(plan) = self
+            .codex_plan
+            .as_ref()
+            .filter(|plan| plan.native_complete())
+        else {
+            return Ok(());
+        };
+        if !self.targets.first().is_some_and(|target| {
+            target.provider_id == "codex"
+                && target.session_id == plan.session_id
+                && target.source_path.as_deref() == Some(plan.source_path.as_str())
+        }) {
+            return Err("Codex 清理计划与目标不一致，已停止操作".into());
+        }
+        self.index_cleanup_sources = codex_plan_index_sources(plan, &self.targets);
+        self.phase = CleanupPhase::IndexOnly;
+        self.last_error = None;
+        persist_operation(path, self)
+    }
+}
+
+/// Called under DELETE_LOCK before scanning native storage or checking running agents.
+pub(super) fn resume_index_cleanup(
+    provider: &str,
+    session: &str,
+    source: &str,
+    resume_only: bool,
+) -> Result<Option<DeleteSessionReply>, String> {
+    let path = operation_path_for(provider, session, source)?;
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return if resume_only {
+                Err("清理记录已结束或不存在，请重新扫描".into())
+            } else {
+                Ok(None)
+            };
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut operation: PendingDeletion =
+        serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    if !operation.targets.first().is_some_and(|saved| {
+        saved.provider_id == provider
+            && saved.session_id == session
+            && saved.source_path.as_deref() == Some(source)
+    }) {
+        return Err("清理记录与目标不一致，已停止操作".into());
+    }
+    operation.checkpoint_completed_codex_index(&path)?;
+    if operation.needs_index_cleanup() {
+        return finish_index_retry(&path, &mut operation, super::purge_deleted_index_sources)
+            .map(Some);
+    }
+    operation.check_native_outcome()?;
+    Ok(None)
 }
 
 #[derive(Debug, Clone)]
@@ -226,9 +385,10 @@ fn pending_sessions_detailed_in(
         }
         // One operation has one visible retry entry. Related historical copies
         // belong to its persisted plan, not to independently retryable tasks.
+        let pending_error = operation.pending_message();
         for mut target in operation.targets.into_iter().take(1) {
             target.cleanup_pending = true;
-            if let Some(error) = &operation.last_error {
+            if let Some(error) = &pending_error {
                 target.summary = Some(format!("待清理：{error}"));
             }
             sessions.push(target);
@@ -245,12 +405,48 @@ pub fn run<P, F>(
 ) -> Result<DeleteSessionReply, String>
 where
     P: FnOnce(&[SessionMeta]) -> Result<(), String>,
-    F: FnOnce(&[SessionMeta]) -> Result<DeleteSessionReply, String>,
+    F: FnMut(&SessionMeta) -> Result<bool, String>,
 {
     let path = operation_path(target)?;
-    run_at(&path, target, snapshot, preflight, action)
+    run_provider_at(
+        &path,
+        target,
+        snapshot,
+        preflight,
+        None,
+        (action, super::purge_deleted_index_sources),
+    )
 }
 
+pub(super) fn run_gemini(target: &SessionMeta, root: &Path) -> Result<DeleteSessionReply, String> {
+    run_gemini_at(
+        &operation_path(target)?,
+        target,
+        root,
+        super::purge_deleted_index_sources,
+    )
+}
+
+fn run_gemini_at(
+    path: &Path,
+    target: &SessionMeta,
+    root: &Path,
+    purge: impl FnOnce(&[(String, String)]) -> Result<(), String>,
+) -> Result<DeleteSessionReply, String> {
+    run_provider_at(
+        path,
+        target,
+        &[],
+        |_| Ok(()),
+        Some(root),
+        (
+            |_: &SessionMeta| unreachable!("Gemini uses its frozen native file plan"),
+            purge,
+        ),
+    )
+}
+
+#[cfg(test)]
 fn run_at<P, F>(
     path: &Path,
     target: &SessionMeta,
@@ -260,9 +456,45 @@ fn run_at<P, F>(
 ) -> Result<DeleteSessionReply, String>
 where
     P: FnOnce(&[SessionMeta]) -> Result<(), String>,
-    F: FnOnce(&[SessionMeta]) -> Result<DeleteSessionReply, String>,
+    F: FnMut(&SessionMeta) -> Result<bool, String>,
+{
+    run_at_with_purge(path, target, snapshot, preflight, action, |_| Ok(()))
+}
+
+#[cfg(test)]
+fn run_at_with_purge<P, F, I>(
+    path: &Path,
+    target: &SessionMeta,
+    snapshot: &[SessionMeta],
+    preflight: P,
+    action: F,
+    purge: I,
+) -> Result<DeleteSessionReply, String>
+where
+    P: FnOnce(&[SessionMeta]) -> Result<(), String>,
+    F: FnMut(&SessionMeta) -> Result<bool, String>,
+    I: FnOnce(&[(String, String)]) -> Result<(), String>,
+{
+    run_provider_at(path, target, snapshot, preflight, None, (action, purge))
+}
+
+fn run_provider_at<P, F, I>(
+    path: &Path,
+    target: &SessionMeta,
+    snapshot: &[SessionMeta],
+    preflight: P,
+    gemini_root: Option<&Path>,
+    (mut action, purge): (F, I),
+) -> Result<DeleteSessionReply, String>
+where
+    P: FnOnce(&[SessionMeta]) -> Result<(), String>,
+    F: FnMut(&SessionMeta) -> Result<bool, String>,
+    I: FnOnce(&[(String, String)]) -> Result<(), String>,
 {
     let is_new = !path.exists();
+    if is_new && target.cleanup_pending {
+        return Err("清理记录已结束，请重新扫描".into());
+    }
     let mut operation: PendingDeletion = if is_new {
         let mut targets = vec![target.clone()];
         if !target.residual {
@@ -286,10 +518,26 @@ where
                     .cloned(),
             );
         }
+        let mut sources = std::collections::HashSet::new();
+        targets.retain(|item| sources.insert(item.source_path.clone()));
+        let gemini_files = if let Some(root) = gemini_root {
+            let source = target.source_path.as_deref().ok_or("缺少会话来源")?;
+            Some(gemini::prepare_deletion_files(
+                root,
+                Path::new(source),
+                &target.session_id,
+            )?)
+        } else {
+            None
+        };
         PendingDeletion {
             targets,
             codex_plan: None,
             last_error: None,
+            phase: CleanupPhase::Native,
+            index_cleanup_sources: Vec::new(),
+            next_native_target: Some(0),
+            gemini_files,
         }
     } else {
         serde_json::from_str(&std::fs::read_to_string(path).map_err(|e| e.to_string())?)
@@ -301,6 +549,12 @@ where
             && saved.source_path == target.source_path
     }) {
         return Err("清理记录与目标不一致，已停止操作".into());
+    }
+    if operation.needs_index_cleanup() {
+        return finish_index_retry(path, &mut operation, purge);
+    }
+    if !is_new {
+        operation.check_native_outcome()?;
     }
     if target.provider_id == "opencode"
         && operation.targets.iter().any(|saved| {
@@ -316,35 +570,214 @@ where
             "OpenCode saved deletion plan spans different storage sources; rescan required".into(),
         );
     }
-    // Rejections are ordinary errors, not partially completed deletions. A
-    // retry retains its existing journal, but a rejected new request writes none.
-    preflight(&operation.targets)?;
-    if is_new {
+    if let Some(root) = gemini_root {
+        if operation.phase == CleanupPhase::Legacy && operation.gemini_files.is_none() {
+            let source = target.source_path.as_deref().ok_or("缺少会话来源")?;
+            operation.gemini_files = Some(gemini::prepare_deletion_files(
+                root,
+                Path::new(source),
+                &target.session_id,
+            )?);
+            operation.next_native_target = Some(0);
+            operation.phase = CleanupPhase::Native;
+            persist_operation(path, &operation)?;
+        }
+    }
+    if operation.gemini_files.is_some() != gemini_root.is_some() {
+        return Err("原生清理记录与当前执行方式不一致".into());
+    }
+    if operation.phase == CleanupPhase::Legacy && operation.next_native_target.is_none() {
+        operation.next_native_target = Some(0);
+        operation.phase = CleanupPhase::Native;
         persist_operation(path, &operation)?;
     }
-    for saved in &mut operation.targets {
-        saved.cleanup_pending = true;
+    let unit_count = operation
+        .gemini_files
+        .as_ref()
+        .map_or(operation.targets.len(), Vec::len);
+    let next = operation
+        .next_native_target
+        .filter(|next| *next < unit_count || (unit_count == 0 && *next == 0))
+        .ok_or("原生清理进度无效，请核对清理记录")?;
+    if operation.targets.iter().any(|item| {
+        item.provider_id != target.provider_id
+            || item.session_id != target.session_id
+            || item.source_path.is_none()
+    }) {
+        return Err("清理记录与目标不一致，已停止操作".into());
     }
-    // Retry exactly the original plan even after scans stop finding a deleted
-    // primary record. Never add new same-ID copies to an existing operation.
-    let reply = match action(&operation.targets) {
-        Err(error) => return mark_pending(path, vec![error]),
-        Ok(DeleteSessionReply::Deleted { warnings }) if !warnings.is_empty() => {
-            return mark_pending(path, warnings)
+    // Preflight only the unfinished part of the frozen plan.
+    if let (Some(root), Some(files)) = (gemini_root, &operation.gemini_files) {
+        let selected = Path::new(target.source_path.as_deref().ok_or("缺少会话来源")?);
+        let allowed = [
+            selected.with_extension("json"),
+            selected.with_extension("jsonl"),
+        ]
+        .map(|path| native_path_key(&path.to_string_lossy()));
+        if files
+            .iter()
+            .any(|file| !allowed.contains(&native_path_key(&file.path.to_string_lossy())))
+        {
+            return Err("Gemini 清理记录中的文件与目标不一致".into());
         }
-        Ok(reply) => reply,
+        ensure_unclaimed_sources(
+            path,
+            target,
+            files[next..].iter().map(|file| file.path.to_string_lossy()),
+        )?;
+        for file in &files[next..] {
+            gemini::validate_deletion_file(root, file, &target.session_id)?;
+        }
+    } else {
+        let remaining = &operation.targets[next..];
+        ensure_unclaimed_sources(
+            path,
+            target,
+            remaining
+                .iter()
+                .filter_map(|item| Some(std::borrow::Cow::Borrowed(item.source_path.as_deref()?))),
+        )?;
+        preflight(remaining)?;
+    }
+    let mut deleted = next > 0;
+    for index in next..unit_count {
+        operation.phase = CleanupPhase::NativeInProgress;
+        persist_operation(path, &operation)?;
+        let outcome = if let (Some(root), Some(files)) = (gemini_root, &operation.gemini_files) {
+            gemini::delete_planned_file(root, &files[index], &target.session_id)
+        } else {
+            let mut saved = operation.targets[index].clone();
+            saved.cleanup_pending |= !is_new || index > 0;
+            action(&saved)
+        };
+        match outcome {
+            Ok(removed) => {
+                deleted |= removed;
+                operation.next_native_target = Some(index + 1);
+                if index + 1 < unit_count {
+                    operation.phase = CleanupPhase::Native;
+                    persist_operation(path, &operation)?;
+                }
+            }
+            Err(error) => {
+                let warning = if index == 0 || gemini_root.is_some() {
+                    error
+                } else {
+                    format!("会话已删除，但残留副本清理失败：{error}")
+                };
+                let sources = provider_index_sources(&operation, index + 1);
+                return finish_deletion(
+                    path,
+                    operation,
+                    Ok(DeleteSessionReply::CleanupPending {
+                        warnings: vec![warning],
+                    }),
+                    sources,
+                    purge,
+                );
+            }
+        }
+    }
+    let sources = provider_index_sources(&operation, unit_count);
+    let reply = if deleted {
+        DeleteSessionReply::Deleted {
+            warnings: Vec::new(),
+        }
+    } else {
+        DeleteSessionReply::NotFound
     };
-    if matches!(
-        reply,
-        DeleteSessionReply::Deleted { .. } | DeleteSessionReply::NotFound
-    ) {
-        if let Err(error) = std::fs::remove_file(path) {
-            return Ok(DeleteSessionReply::CleanupPending {
-                warnings: vec![format!("清理已完成，但无法更新清理记录：{error}")],
+    finish_deletion(path, operation, Ok(reply), sources, purge)
+}
+
+fn provider_index_sources(operation: &PendingDeletion, visited: usize) -> IndexSources {
+    if let Some(files) = &operation.gemini_files {
+        let mut sources = session_index_sources(&operation.targets);
+        if let Some(raw) = operation.targets[0].source_path.as_deref() {
+            for file in &files[..visited] {
+                sources.push(("gemini".into(), file.path.to_string_lossy().into_owned()));
+                if let Some(extension) = file.path.extension() {
+                    let scanned = Path::new(raw).with_extension(extension);
+                    sources.push(("gemini".into(), scanned.to_string_lossy().into_owned()));
+                }
+            }
+        }
+        return sources;
+    }
+    session_index_sources(&operation.targets[..visited])
+}
+
+fn session_index_sources(targets: &[SessionMeta]) -> IndexSources {
+    targets
+        .iter()
+        .filter_map(|item| Some((item.provider_id.clone(), item.source_path.clone()?)))
+        .collect()
+}
+
+fn ensure_unclaimed_sources<'a>(
+    journal: &Path,
+    target: &SessionMeta,
+    sources: impl IntoIterator<Item = std::borrow::Cow<'a, str>>,
+) -> Result<(), String> {
+    let key = |source: &str| {
+        if target.provider_id == "codex" {
+            codex_batch_path_key(source)
+        } else {
+            native_path_key(source)
+        }
+    };
+    let sources: std::collections::HashSet<_> =
+        sources.into_iter().map(|source| key(&source)).collect();
+    if sources.is_empty() {
+        return Ok(());
+    }
+    let directory = journal.parent().ok_or("缺少清理记录目录")?;
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.to_string()),
+    };
+    for entry in entries {
+        let path = entry.map_err(|error| error.to_string())?.path();
+        if path == journal
+            || path.extension().is_none_or(|ext| ext != "json")
+            || infer_journal_provider(&path, None)
+                .is_some_and(|provider| provider != target.provider_id)
+        {
+            continue;
+        }
+        let unreadable = |error| format!("无法核对独立清理记录 {}：{error}", path.display());
+        let bytes = std::fs::read(&path).map_err(|error| unreadable(error.to_string()))?;
+        let other = serde_json::from_slice::<PendingDeletion>(&bytes)
+            .map_err(|error| unreadable(error.to_string()))?;
+        if !other.targets.first().is_some_and(|saved| {
+            saved.provider_id == target.provider_id && saved.session_id == target.session_id
+        }) {
+            continue;
+        }
+        let matching_key = |source: &str| sources.contains(&key(source));
+        let claims_source = other
+            .targets
+            .iter()
+            .filter_map(|saved| saved.source_path.as_deref())
+            .any(matching_key)
+            || other
+                .index_cleanup_sources
+                .iter()
+                .any(|(_, source)| matching_key(source))
+            || other
+                .gemini_files
+                .iter()
+                .flatten()
+                .any(|file| matching_key(&file.path.to_string_lossy()))
+            || other.codex_plan.as_ref().is_some_and(|plan| {
+                plan.deletion_paths()
+                    .any(|path| matching_key(&path.to_string_lossy()))
             });
+        if claims_source {
+            return Err("目标已由另一条清理记录处理，请先单独完成该记录".into());
         }
     }
-    Ok(reply)
+    Ok(())
 }
 
 /// Codex pagination expands beyond the visible scan snapshot. Persist those
@@ -355,7 +788,7 @@ pub fn run_codex(
     roots: &[PathBuf],
 ) -> Result<DeleteSessionReply, String> {
     use super::providers::codex;
-    run_codex_at(
+    run_codex_at_with_purge(
         &operation_path(target)?,
         target,
         snapshot,
@@ -381,8 +814,86 @@ pub fn run_codex(
             }
             codex::cleanup_after_delete(id)
         },
-        |path| std::fs::remove_file(path).map_err(|e| e.to_string()),
+        (
+            |path: &Path| std::fs::remove_file(path).map_err(|e| e.to_string()),
+            super::purge_deleted_index_sources,
+        ),
     )
+}
+
+fn finish_index_retry(
+    path: &Path,
+    operation: &mut PendingDeletion,
+    purge: impl FnOnce(&[(String, String)]) -> Result<(), String>,
+) -> Result<DeleteSessionReply, String> {
+    if let Err(error) = purge(&operation.index_cleanup_sources) {
+        return mark_pending(path, vec![format!("应用正文索引清理失败：{error}")]);
+    }
+    if operation.phase == CleanupPhase::IndexBeforeNative {
+        operation.phase = CleanupPhase::Native;
+        operation.index_cleanup_sources.clear();
+        let message = "正文索引清理已完成，仍有原生清理任务待继续".to_owned();
+        let mut warnings = vec![message.clone()];
+        operation.last_error = Some(message);
+        if let Err(error) = persist_operation(path, operation) {
+            warnings.push(format!("无法保存清理进度：{error}"));
+        }
+        return Ok(DeleteSessionReply::CleanupPending { warnings });
+    }
+    if let Err(error) = std::fs::remove_file(path) {
+        return Ok(DeleteSessionReply::CleanupPending {
+            warnings: vec![format!("清理已完成，但无法更新清理记录：{error}")],
+        });
+    }
+    Ok(DeleteSessionReply::Deleted {
+        warnings: Vec::new(),
+    })
+}
+
+fn finish_deletion(
+    path: &Path,
+    mut operation: PendingDeletion,
+    native: Result<DeleteSessionReply, String>,
+    sources: IndexSources,
+    purge: impl FnOnce(&[(String, String)]) -> Result<(), String>,
+) -> Result<DeleteSessionReply, String> {
+    let (reply, mut warnings) = match native {
+        Ok(DeleteSessionReply::Deleted { warnings }) if warnings.is_empty() => {
+            (Some(DeleteSessionReply::Deleted { warnings }), Vec::new())
+        }
+        Ok(DeleteSessionReply::NotFound) => (Some(DeleteSessionReply::NotFound), Vec::new()),
+        Ok(
+            DeleteSessionReply::Deleted { warnings }
+            | DeleteSessionReply::CleanupPending { warnings },
+        ) => (None, warnings),
+        Err(error) => (None, vec![error]),
+    };
+    if let Some(reply) = reply {
+        operation.phase = CleanupPhase::IndexOnly;
+        operation.index_cleanup_sources = sources;
+        operation.last_error = None;
+        persist_operation(path, &operation)
+            .map_err(|e| format!("原生清理已完成，但无法保存索引清理记录：{e}"))?;
+        return match finish_index_retry(path, &mut operation, purge)? {
+            DeleteSessionReply::Deleted { .. } => Ok(reply),
+            pending => Ok(pending),
+        };
+    }
+    // Checkpoint the index purge separately from the unfinished native work.
+    operation.phase = CleanupPhase::IndexBeforeNative;
+    operation.index_cleanup_sources = sources;
+    operation.last_error = Some(warnings.join("；"));
+    persist_operation(path, &operation)?;
+    if let Err(error) = purge(&operation.index_cleanup_sources) {
+        warnings.push(format!("应用正文索引清理失败：{error}"));
+        return mark_pending(path, warnings);
+    }
+    operation.phase = CleanupPhase::Native;
+    operation.index_cleanup_sources.clear();
+    if let Err(error) = persist_operation(path, &operation) {
+        warnings.push(format!("无法保存清理进度：{error}"));
+    }
+    Ok(DeleteSessionReply::CleanupPending { warnings })
 }
 
 thread_local! {
@@ -395,7 +906,14 @@ fn codex_batch_path_key(raw: &str) -> String {
         .strip_suffix(".zst")
         .filter(|plain| plain.ends_with(".jsonl"))
         .unwrap_or(raw);
-    let candidate = Path::new(stripped_zst);
+    native_path_key(stripped_zst)
+}
+
+fn native_path_key(source: &str) -> String {
+    if source.starts_with("sqlite") {
+        return source.to_owned();
+    }
+    let candidate = Path::new(source);
     let resolved = candidate
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -521,6 +1039,7 @@ fn persist_operation(path: &Path, operation: &PendingDeletion) -> Result<(), Str
     super::providers::utils::atomic_write_json(path, operation)
 }
 
+#[cfg(test)]
 fn run_codex_at<I, C, D>(
     path: &Path,
     target: &SessionMeta,
@@ -535,6 +1054,32 @@ where
     C: FnMut(&str) -> Result<(), String>,
     D: FnMut(&Path) -> Result<(), String>,
 {
+    run_codex_at_with_purge(
+        path,
+        target,
+        snapshot,
+        roots,
+        index_decision,
+        cleanup,
+        (remove, |_: &[(String, String)]| Ok(())),
+    )
+}
+
+fn run_codex_at_with_purge<I, C, D, F>(
+    path: &Path,
+    target: &SessionMeta,
+    snapshot: &[SessionMeta],
+    roots: &[PathBuf],
+    index_decision: I,
+    cleanup: C,
+    (remove, purge): (D, F),
+) -> Result<DeleteSessionReply, String>
+where
+    I: FnOnce(&SessionMeta) -> Result<bool, String>,
+    C: FnMut(&str) -> Result<(), String>,
+    D: FnMut(&Path) -> Result<(), String>,
+    F: FnOnce(&[(String, String)]) -> Result<(), String>,
+{
     use super::providers::codex;
     let existing = match std::fs::read(path) {
         Ok(bytes) => {
@@ -543,7 +1088,10 @@ where
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.to_string()),
     };
-    let legacy = existing.as_ref().is_some_and(|op| op.codex_plan.is_none());
+    if existing.is_none() && target.cleanup_pending {
+        return Err("清理记录已结束，请重新扫描".into());
+    }
+    let is_new = existing.is_none();
     let mut operation = existing.unwrap_or_else(|| {
         let mut targets = vec![target.clone()];
         if !target.residual {
@@ -563,6 +1111,10 @@ where
             targets,
             codex_plan: None,
             last_error: None,
+            phase: CleanupPhase::Native,
+            index_cleanup_sources: Vec::new(),
+            next_native_target: None,
+            gemini_files: None,
         }
     });
     if !operation.targets.first().is_some_and(|saved| {
@@ -572,29 +1124,24 @@ where
     }) {
         return Err("Codex journal target mismatch".into());
     }
-    if legacy
-        && operation.targets.iter().any(|item| {
-            item.source_path
-                .as_deref()
-                .is_none_or(|source| !Path::new(source).is_file())
-        })
-    {
-        return Err(
-            "旧 Codex 清理记录缺少分页删除计划且源文件已消失；保留记录，请人工核对剩余分页文件"
-                .into(),
-        );
+    operation.checkpoint_completed_codex_index(path)?;
+    if operation.needs_index_cleanup() {
+        return finish_index_retry(path, &mut operation, purge);
+    }
+    if !is_new {
+        operation.check_native_outcome()?;
     }
     // Never freeze the result of the index lookup across attempts. Configuration
     // and authoritative thread mappings can change after an index checkpoint.
     // Failure here must preserve both the original journal and every file.
     let current_cleanup_index = index_decision(&operation.targets[0])?;
-    if operation.codex_plan.is_none() {
+    let save_plan = operation.codex_plan.is_none();
+    if save_plan {
         operation.codex_plan = Some(codex::prepare_deletion_plan(
             &operation.targets,
             roots,
             current_cleanup_index,
         )?);
-        persist_operation(path, &operation)?;
     }
     let mut plan = operation.codex_plan.clone().ok_or("Missing Codex plan")?;
     if plan.session_id != target.session_id
@@ -602,28 +1149,70 @@ where
     {
         return Err("Codex persisted plan target mismatch".into());
     }
+    ensure_unclaimed_sources(
+        path,
+        target,
+        plan.deletion_paths().map(Path::to_string_lossy),
+    )?;
+    if save_plan {
+        persist_operation(path, &operation)?;
+    }
     // Validation rejection does not rewrite the existing journal.
     codex::validate_deletion_index_decision(&plan, current_cleanup_index)?;
     codex::validate_deletion_plan(&plan, roots)?;
+    operation.phase = CleanupPhase::NativeInProgress;
+    persist_operation(path, &operation)?;
     let result = codex::execute_deletion_plan_validated(&mut plan, cleanup, remove, |progress| {
         operation.codex_plan = Some(progress.clone());
-        persist_operation(path, &operation)
+        if progress.native_complete() {
+            // finish_deletion checkpoints the final unit and index-only phase together.
+            Ok(())
+        } else {
+            persist_operation(path, &operation)
+        }
     });
     let executed = executed_plan_units(&plan);
+    let removed_paths: std::collections::HashSet<_> = executed
+        .iter()
+        .map(|(_, path)| codex_batch_path_key(path))
+        .collect();
+    let mut sources = codex_plan_index_sources(&plan, &operation.targets);
+    sources.extend(snapshot.iter().filter_map(|item| {
+        let path = item.source_path.as_deref()?;
+        (item.provider_id == "codex"
+            && item.session_id == target.session_id
+            && removed_paths.contains(&codex_batch_path_key(path)))
+        .then(|| ("codex".to_owned(), path.to_owned()))
+    }));
     if !executed.is_empty() {
         LAST_EXECUTED_CODEX_UNITS.with(|units| units.borrow_mut().extend(executed));
     }
-    if let Err(error) = result {
-        return mark_pending(path, vec![error]);
-    }
-    if let Err(error) = std::fs::remove_file(path) {
-        return Ok(DeleteSessionReply::CleanupPending {
-            warnings: vec![format!("清理完成，记录更新失败：{error}")],
-        });
-    }
-    Ok(DeleteSessionReply::Deleted {
-        warnings: Vec::new(),
-    })
+    finish_deletion(
+        path,
+        operation,
+        result.map(|()| DeleteSessionReply::Deleted {
+            warnings: Vec::new(),
+        }),
+        sources,
+        purge,
+    )
+}
+
+fn codex_plan_index_sources(
+    plan: &super::providers::codex::DeletionPlan,
+    targets: &[SessionMeta],
+) -> IndexSources {
+    let mut sources: IndexSources = executed_plan_units(plan)
+        .into_iter()
+        .map(|(_, source)| ("codex".to_owned(), source))
+        .collect();
+    sources.extend(targets.iter().filter_map(|item| {
+        if item.provider_id != "codex" || item.session_id != plan.session_id {
+            return None;
+        }
+        Some(("codex".to_owned(), item.source_path.clone()?))
+    }));
+    sources
 }
 
 fn mark_pending(path: &Path, mut warnings: Vec<String>) -> Result<DeleteSessionReply, String> {
@@ -1367,6 +1956,10 @@ mod tests {
                 targets: vec![target],
                 codex_plan: None,
                 last_error: None,
+                phase: CleanupPhase::Native,
+                index_cleanup_sources: Vec::new(),
+                next_native_target: None,
+                gemini_files: None,
             },
         )
         .unwrap();
@@ -1432,6 +2025,13 @@ mod tests {
         }
     }
     use super::*;
+
+    fn provider_target(provider: &str, id: &str, source: &Path, residual: bool) -> SessionMeta {
+        serde_json::from_value(serde_json::json!({
+            "providerId": provider, "sessionId": id, "sourcePath": source, "residual": residual,
+        }))
+        .unwrap()
+    }
 
     fn codex_fixture(root: &Path) -> (SessionMeta, PathBuf, PathBuf) {
         let base = root.join("base.jsonl");
@@ -1561,9 +2161,9 @@ mod tests {
                 assert_eq!(plan.len(), 1);
                 Ok(())
             },
-            |plan| {
-                assert_eq!(plan.len(), 1);
-                Ok(DeleteSessionReply::Deleted { warnings: vec![] })
+            |item| {
+                assert_eq!(item.source_path, target.source_path);
+                Ok(true)
             },
         )
         .unwrap();
@@ -1574,6 +2174,10 @@ mod tests {
                 targets: vec![target.clone(), other],
                 codex_plan: None,
                 last_error: None,
+                phase: CleanupPhase::Native,
+                index_cleanup_sources: Vec::new(),
+                next_native_target: Some(0),
+                gemini_files: None,
             },
         )
         .unwrap();
@@ -1735,6 +2339,10 @@ mod tests {
             targets: vec![target.clone()],
             codex_plan: None,
             last_error: None,
+            phase: CleanupPhase::Legacy,
+            index_cleanup_sources: Vec::new(),
+            next_native_target: None,
+            gemini_files: None,
         };
         persist_operation(&journal, &legacy).unwrap();
         std::fs::remove_file(&leaf).unwrap();
@@ -1754,7 +2362,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_legacy_intact_plan_upgrades_before_mutation() {
+    fn codex_legacy_without_a_frozen_plan_cannot_delete_intact_files() {
         let temp = tempfile::tempdir().unwrap();
         let (target, leaf, base) = codex_fixture(temp.path());
         let journal = temp.path().join("operation.json");
@@ -1764,25 +2372,81 @@ mod tests {
                 targets: vec![target.clone()],
                 codex_plan: None,
                 last_error: None,
+                phase: CleanupPhase::Legacy,
+                index_cleanup_sources: Vec::new(),
+                next_native_target: None,
+                gemini_files: None,
             },
         )
         .unwrap();
-        run_codex_at(
+        let before = std::fs::read(&journal).unwrap();
+        let error = run_codex_at(
             &journal,
             &target,
             &[],
             &[temp.path().to_path_buf()],
-            |_| Ok(false),
+            |_| panic!("no index discovery"),
             |_| panic!("no index cleanup"),
-            |path| {
-                let saved: PendingDeletion =
-                    serde_json::from_slice(&std::fs::read(&journal).unwrap()).unwrap();
-                assert!(saved.codex_plan.is_some());
-                std::fs::remove_file(path).map_err(|e| e.to_string())
-            },
+            |_| panic!("no file mutation"),
+        )
+        .unwrap_err();
+        assert!(error.contains("旧版记录"));
+        assert_eq!(std::fs::read(&journal).unwrap(), before);
+        assert!(leaf.exists() && base.exists());
+    }
+
+    #[test]
+    fn codex_legacy_completed_plan_resumes_only_application_index_cleanup() {
+        use super::super::providers::codex;
+
+        let temp = tempfile::tempdir().unwrap();
+        let (target, leaf, base) = codex_fixture(temp.path());
+        let roots = [temp.path().to_path_buf()];
+        let mut plan =
+            codex::prepare_deletion_plan(std::slice::from_ref(&target), &roots, true).unwrap();
+        codex::execute_deletion_plan_validated(
+            &mut plan,
+            |_| Ok(()),
+            |path| std::fs::remove_file(path).map_err(|error| error.to_string()),
+            |_| Ok(()),
         )
         .unwrap();
-        assert!(!leaf.exists() && !base.exists() && !journal.exists());
+        let journal = temp.path().join("operation.json");
+        std::fs::write(
+            &journal,
+            serde_json::to_vec(&serde_json::json!({"targets": [&target], "codex_plan": plan}))
+                .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(&leaf, "replacement on the same path").unwrap();
+
+        let reply = run_codex_at_with_purge(
+            &journal,
+            &target,
+            &[],
+            &roots,
+            |_| panic!("native index discovery after completion"),
+            |_| panic!("native index cleanup after completion"),
+            (
+                |_: &Path| panic!("native file removal after completion"),
+                |sources: &[(String, String)]| {
+                    for source in [&leaf, &base] {
+                        let source_key = codex_batch_path_key(&source.to_string_lossy());
+                        assert!(sources.iter().any(|(provider, source)| {
+                            provider == "codex" && codex_batch_path_key(source) == source_key
+                        }));
+                    }
+                    Ok(())
+                },
+            ),
+        )
+        .unwrap();
+        assert!(matches!(reply, DeleteSessionReply::Deleted { .. }));
+        assert!(!journal.exists() && !base.exists());
+        assert_eq!(
+            std::fs::read_to_string(leaf).unwrap(),
+            "replacement on the same path"
+        );
     }
 
     #[test]
@@ -1894,6 +2558,625 @@ mod tests {
     }
 
     #[test]
+    fn failed_application_index_cleanup_retains_an_index_only_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let journal = temp.path().join("cleanup.json");
+        let (mut target, _, _) = codex_fixture(temp.path());
+        target.provider_id = "deepseek".into();
+        let sources = vec![(
+            target.provider_id.clone(),
+            target.source_path.clone().unwrap(),
+        )];
+        let result = run_at_with_purge(
+            &journal,
+            &target,
+            &[],
+            |_| Ok(()),
+            |_| Ok(true),
+            |_| Err("fixture index write failure".into()),
+        )
+        .unwrap();
+        assert!(
+            matches!(result, DeleteSessionReply::CleanupPending { warnings } if warnings.iter().any(|warning| warning.contains("fixture index write failure")))
+        );
+        let saved: PendingDeletion =
+            serde_json::from_slice(&std::fs::read(&journal).unwrap()).unwrap();
+        assert_eq!(saved.index_cleanup_sources, sources);
+        let (sessions, warnings) = pending_sessions_report_in(temp.path()).unwrap();
+        assert!(warnings.is_empty());
+        assert!(sessions[0].cleanup_pending);
+        assert!(sessions[0]
+            .summary
+            .as_deref()
+            .is_some_and(|summary| summary.contains("fixture index write failure")));
+        let result = run_at_with_purge(
+            &journal,
+            &target,
+            &[],
+            |_| panic!("an index-only retry must skip native preflight"),
+            |_| panic!("an index-only retry must skip native deletion"),
+            |saved| {
+                assert_eq!(saved, sources);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(matches!(result, DeleteSessionReply::Deleted { .. }));
+        assert!(!journal.exists());
+    }
+
+    #[test]
+    fn partial_native_cleanup_checkpoints_progress_before_failed_or_interrupted_index_purge() {
+        for interrupted in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let journal = root.path().join("journals/operation.json");
+            let active = root.path().join("active.json");
+            let archived = root.path().join("archived.json");
+            std::fs::write(&active, "original active session").unwrap();
+            std::fs::write(&archived, "original archived session").unwrap();
+            let target = provider_target("grokbuild", "parent", &active, false);
+            let residual = provider_target("grokbuild", "parent", &archived, true);
+            let plan = [residual];
+            let attempt = std::panic::catch_unwind(|| {
+                run_at_with_purge(
+                    &journal,
+                    &target,
+                    &plan,
+                    |_| Ok(()),
+                    |item| {
+                        if item.residual {
+                            return Err("archived session locked".into());
+                        }
+                        std::fs::remove_file(item.source_path.as_deref().unwrap()).unwrap();
+                        Ok(true)
+                    },
+                    |_| {
+                        if interrupted {
+                            panic!("power lost during index purge");
+                        }
+                        Err("index busy".into())
+                    },
+                )
+            });
+            if interrupted {
+                assert!(attempt.is_err());
+            } else {
+                assert!(matches!(
+                    attempt.unwrap().unwrap(),
+                    DeleteSessionReply::CleanupPending { .. }
+                ));
+            }
+            assert!(!active.exists() && archived.exists());
+            std::fs::write(&active, "new active session at old path").unwrap();
+
+            let index_retry = run_at_with_purge(
+                &journal,
+                &target,
+                &[],
+                |_| panic!("native preflight during index retry"),
+                |_| panic!("native deletion during index retry"),
+                |sources| {
+                    assert_eq!(
+                        sources,
+                        session_index_sources(&[target.clone(), plan[0].clone()])
+                    );
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(matches!(
+                index_retry,
+                DeleteSessionReply::CleanupPending { .. }
+            ));
+            assert!(archived.exists());
+
+            let native_retry = run_at(
+                &journal,
+                &target,
+                &[],
+                |remaining| {
+                    assert_eq!(remaining.len(), 1);
+                    assert_eq!(remaining[0].source_path, plan[0].source_path);
+                    Ok(())
+                },
+                |item| {
+                    assert_eq!(item.source_path, plan[0].source_path);
+                    std::fs::remove_file(item.source_path.as_deref().unwrap()).unwrap();
+                    Ok(true)
+                },
+            )
+            .unwrap();
+            assert!(matches!(native_retry, DeleteSessionReply::Deleted { .. }));
+            assert!(!archived.exists() && !journal.exists());
+            assert_eq!(
+                std::fs::read_to_string(active).unwrap(),
+                "new active session at old path"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn gemini_retries_only_the_frozen_unfinished_file_after_partial_native_deletion() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        for sibling_existed in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let active = root.path().join("project/chats/session.jsonl");
+            let sibling = active.with_extension("json");
+            std::fs::create_dir_all(active.parent().unwrap()).unwrap();
+            std::fs::write(&active, r#"{"sessionId":"session-1"}"#).unwrap();
+            if sibling_existed {
+                std::fs::write(&sibling, r#"{"sessionId":"session-1","messages":[]}"#).unwrap();
+            }
+            let locked = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&active)
+                .unwrap();
+            let target = provider_target("gemini", "session-1", &active, false);
+            let journal = root.path().join("operation.json");
+            let first = run_gemini_at(&journal, &target, root.path(), |sources| {
+                assert_eq!(
+                    sources
+                        .iter()
+                        .any(|(_, source)| source == &sibling.to_string_lossy()),
+                    sibling_existed,
+                );
+                Err("fts locked".into())
+            })
+            .unwrap();
+            assert!(matches!(first, DeleteSessionReply::CleanupPending { .. }));
+            assert!(active.exists() && !sibling.exists());
+            let saved: PendingDeletion =
+                serde_json::from_slice(&std::fs::read(&journal).unwrap()).unwrap();
+            assert_eq!(saved.next_native_target, Some(usize::from(sibling_existed)));
+
+            let replacement = r#"{"sessionId":"session-1","messages":[{"id":"new","type":"user","content":"new session data"}]}"#;
+            std::fs::write(&sibling, replacement).unwrap();
+            drop(locked);
+            let index_retry = run_gemini_at(&journal, &target, root.path(), |_| Ok(())).unwrap();
+            assert!(matches!(
+                index_retry,
+                DeleteSessionReply::CleanupPending { .. }
+            ));
+            assert!(active.exists() && sibling.exists());
+
+            let native_retry = run_gemini_at(&journal, &target, root.path(), |_| Ok(())).unwrap();
+            assert!(matches!(native_retry, DeleteSessionReply::Deleted { .. }));
+            assert!(!active.exists() && !journal.exists());
+            assert_eq!(std::fs::read_to_string(sibling).unwrap(), replacement);
+        }
+    }
+
+    #[test]
+    fn operations_cannot_delete_files_reserved_by_an_independent_journal() {
+        let temp = tempfile::tempdir().unwrap();
+        let active = provider_target("grokbuild", "session-1", &temp.path().join("active"), false);
+        let archive = provider_target("grokbuild", "session-1", &temp.path().join("archive"), true);
+        let archive_path = temp.path().join("archive-op.json");
+        let active_path = temp.path().join("active-op.json");
+        let reply = run_at_with_purge(
+            &archive_path,
+            &archive,
+            &[],
+            |_| Ok(()),
+            |_| Ok(true),
+            |_| Err("archive index locked".into()),
+        )
+        .unwrap();
+        assert!(matches!(reply, DeleteSessionReply::CleanupPending { .. }));
+        // A scan that did not mark the archive as pending cannot bypass its journal.
+        let error = run_at_with_purge(
+            &active_path,
+            &active,
+            std::slice::from_ref(&archive),
+            |_| panic!("preflight for overlapping native deletion"),
+            |_| panic!("overlapping native deletion"),
+            |_| panic!("overlapping index purge"),
+        )
+        .unwrap_err();
+        assert!(error.contains("另一条清理记录"));
+        assert!(archive_path.exists() && !active_path.exists());
+        run_at(
+            &archive_path,
+            &archive,
+            &[],
+            |_| panic!("archive native preflight"),
+            |_| panic!("archive native deletion"),
+        )
+        .unwrap();
+
+        // The reverse direction is also blocked when an incomplete parent has reserved the archive.
+        run_at(
+            &active_path,
+            &active,
+            std::slice::from_ref(&archive),
+            |_| Ok(()),
+            |_| Err("active native cleanup failed".into()),
+        )
+        .unwrap();
+        let error = run_at(
+            &archive_path,
+            &archive,
+            &[],
+            |_| panic!("preflight for a reserved archive"),
+            |_| panic!("native cleanup for a reserved archive"),
+        )
+        .unwrap_err();
+        assert!(error.contains("另一条清理记录"));
+        assert!(active_path.exists() && !archive_path.exists());
+    }
+
+    #[test]
+    fn old_provider_records_validate_preflight_on_legacy_upgrade_and_reject_corrupt_checkpoints() {
+        let root = tempfile::tempdir().unwrap();
+        let journal = root.path().join("operation.json");
+        let active = root
+            .path()
+            .join("tmp")
+            .join("proj")
+            .join("chats")
+            .join("session-1.json");
+        std::fs::create_dir_all(active.parent().unwrap()).unwrap();
+        std::fs::write(
+            &active,
+            r#"{"sessionId":"different-session","messages":[]}"#,
+        )
+        .unwrap();
+        let target = provider_target("gemini", "session", &active, false);
+
+        // Legacy v1.8.4 Gemini record without `phase` runs Gemini preflight before touching
+        // any file, refusing to overwrite a replaced session with a different sessionId.
+        let mut old = serde_json::json!({"targets": [&target], "last_error": "index locked"});
+        let legacy_bytes = serde_json::to_vec(&old).unwrap();
+        std::fs::write(&journal, &legacy_bytes).unwrap();
+        assert!(run_gemini_at(&journal, &target, root.path(), |_| panic!(
+            "unverified index cleanup"
+        ))
+        .is_err());
+        assert_eq!(std::fs::read(&journal).unwrap(), legacy_bytes);
+
+        // Explicit `phase = "native"` without `next_native_target` is still rejected as corrupt.
+        old["phase"] = serde_json::json!("native");
+        let bytes = serde_json::to_vec(&old).unwrap();
+        std::fs::write(&journal, &bytes).unwrap();
+        assert!(run_at_with_purge(
+            &journal,
+            &target,
+            &[],
+            |_| panic!("unverified native preflight"),
+            |_| panic!("unverified native deletion"),
+            |_| panic!("unverified index cleanup"),
+        )
+        .unwrap_err()
+        .contains("旧版记录"));
+        assert_eq!(std::fs::read(&journal).unwrap(), bytes);
+
+        old["next_native_target"] = serde_json::json!(0);
+        let bytes = serde_json::to_vec(&old).unwrap();
+        std::fs::write(&journal, &bytes).unwrap();
+        assert!(run_gemini_at(&journal, &target, root.path(), |_| panic!(
+            "unverified index cleanup"
+        ))
+        .unwrap_err()
+        .contains("逐文件清理进度"));
+        assert_eq!(std::fs::read(&journal).unwrap(), bytes);
+
+        let sources = session_index_sources(std::slice::from_ref(&target));
+        old.as_object_mut().unwrap().remove("phase");
+        old["index_cleanup_sources"] = serde_json::json!(&sources);
+        std::fs::write(&journal, serde_json::to_vec(&old).unwrap()).unwrap();
+        let reply = run_at_with_purge(
+            &journal,
+            &target,
+            &[],
+            |_| panic!("legacy index checkpoint must bypass preflight"),
+            |_| panic!("legacy index checkpoint must bypass native replay"),
+            |saved| {
+                assert_eq!(saved, sources);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(matches!(reply, DeleteSessionReply::Deleted { .. }));
+        assert!(!journal.exists());
+        assert_eq!(
+            std::fs::read_to_string(active).unwrap(),
+            r#"{"sessionId":"different-session","messages":[]}"#
+        );
+    }
+
+    #[test]
+    fn index_phase_is_durable_before_the_first_purge_and_survives_interruption() {
+        let temp = tempfile::tempdir().unwrap();
+        let journal = temp.path().join("operation.json");
+        let (mut target, _, _) = codex_fixture(temp.path());
+        target.provider_id = "grokbuild".into();
+        let sources = vec![(
+            target.provider_id.clone(),
+            target.source_path.clone().unwrap(),
+        )];
+        let interrupted = std::panic::catch_unwind(|| {
+            let _ = run_at_with_purge(
+                &journal,
+                &target,
+                &[],
+                |_| Ok(()),
+                |_| Ok(false),
+                |_| {
+                    let saved: PendingDeletion =
+                        serde_json::from_slice(&std::fs::read(&journal).unwrap()).unwrap();
+                    assert!(saved.phase == CleanupPhase::IndexOnly);
+                    assert_eq!(saved.index_cleanup_sources, sources);
+                    panic!("interrupted during purge")
+                },
+            );
+        });
+        assert!(interrupted.is_err());
+        run_at_with_purge(
+            &journal,
+            &target,
+            &[],
+            |_| panic!("native preflight"),
+            |_| panic!("native deletion"),
+            |keys| {
+                assert_eq!(keys, sources);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!journal.exists());
+    }
+
+    #[test]
+    fn failure_to_save_index_error_details_preserves_the_index_only_phase() {
+        let temp = tempfile::tempdir().unwrap();
+        let journal = temp.path().join("journal.json");
+        let backup = temp.path().join("checkpoint");
+        let (mut target, _, _) = codex_fixture(temp.path());
+        target.provider_id = "grokbuild".into();
+        let source = (
+            target.provider_id.clone(),
+            target.source_path.clone().unwrap(),
+        );
+        let result = run_at_with_purge(
+            &journal,
+            &target,
+            &[],
+            |_| Ok(()),
+            |_| Ok(false),
+            |_| {
+                std::fs::rename(&journal, &backup).unwrap();
+                std::fs::create_dir(&journal).unwrap();
+                Err("index busy".into())
+            },
+        )
+        .unwrap();
+        assert!(
+            matches!(result, DeleteSessionReply::CleanupPending { warnings }
+            if warnings.iter().any(|w| w.contains("无法保存清理错误详情")))
+        );
+        std::fs::remove_dir(&journal).unwrap();
+        std::fs::rename(backup, &journal).unwrap();
+        run_at_with_purge(
+            &journal,
+            &target,
+            &[],
+            |_| panic!("preflight"),
+            |_| panic!("native replay"),
+            |sources| {
+                assert_eq!(sources, std::slice::from_ref(&source));
+                Ok(())
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn failed_completion_checkpoint_stops_before_purge_and_recovers_idempotently_on_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let journal = temp.path().join("operation.json");
+        let backup = temp.path().join("checkpoint");
+        let (mut target, _, _) = codex_fixture(temp.path());
+        target.provider_id = "grokbuild".into();
+        let failure = run_at_with_purge(
+            &journal,
+            &target,
+            &[],
+            |_| Ok(()),
+            |_| {
+                std::fs::rename(&journal, &backup).unwrap();
+                std::fs::create_dir(&journal).unwrap();
+                Ok(false)
+            },
+            |_| panic!("purge attempted without a durable checkpoint"),
+        )
+        .unwrap_err();
+        assert!(failure.contains("无法保存索引清理记录"));
+        std::fs::remove_dir(&journal).unwrap();
+        std::fs::rename(backup, &journal).unwrap();
+
+        let mut purged = false;
+        let reply = run_at_with_purge(
+            &journal,
+            &target,
+            &[],
+            |_| Ok(()),
+            |_| Ok(false),
+            |_| {
+                purged = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(matches!(reply, DeleteSessionReply::NotFound));
+        assert!(purged);
+        assert!(!journal.exists());
+    }
+
+    #[test]
+    fn interrupted_or_legacy_non_codex_journal_recovers_cleanly_on_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let journal = temp.path().join("operation.json");
+        let (mut target, _, _) = codex_fixture(temp.path());
+        target.provider_id = "grokbuild".into();
+        let interrupted = std::panic::catch_unwind(|| {
+            let _ = run_at(
+                &journal,
+                &target,
+                &[],
+                |_| Ok(()),
+                |_| panic!("interrupted before reporting native outcome"),
+            );
+        });
+        assert!(interrupted.is_err());
+        assert!(journal.exists());
+
+        let reply = run_at(&journal, &target, &[], |_| Ok(()), |_| Ok(true)).unwrap();
+        assert!(matches!(reply, DeleteSessionReply::Deleted { .. }));
+        assert!(!journal.exists());
+
+        // Legacy v1.8.4 journal without phase / next_native_target also recovers cleanly.
+        persist_operation(
+            &journal,
+            &PendingDeletion {
+                phase: CleanupPhase::Legacy,
+                targets: vec![target.clone()],
+                codex_plan: None,
+                last_error: Some("上次进程被退出".into()),
+                index_cleanup_sources: Vec::new(),
+                next_native_target: None,
+                gemini_files: None,
+            },
+        )
+        .unwrap();
+        let legacy_reply = run_at(&journal, &target, &[], |_| Ok(()), |_| Ok(false)).unwrap();
+        assert!(matches!(legacy_reply, DeleteSessionReply::NotFound));
+        assert!(!journal.exists());
+    }
+
+    #[test]
+    fn single_and_batch_resume_index_before_agent_and_codex_checks_and_require_the_journal() {
+        let temp = tempfile::tempdir().unwrap();
+        TEST_JOURNAL_DIRECTORY.with(|dir| *dir.borrow_mut() = Some(temp.path().join("journals")));
+        let (target, leaf, _) = codex_fixture(temp.path());
+        let request = super::super::DeleteSessionRequest {
+            provider_id: target.provider_id.clone(),
+            session_id: target.session_id.clone(),
+            source_path: target.source_path.clone().unwrap(),
+            include_project: false,
+            resume_only: true,
+        };
+        let journal = operation_path(&target).unwrap();
+        let operation = PendingDeletion {
+            targets: vec![target.clone()],
+            codex_plan: None,
+            last_error: None,
+            phase: CleanupPhase::IndexOnly,
+            next_native_target: None,
+            gemini_files: None,
+            index_cleanup_sources: vec![],
+        };
+        let single = || {
+            super::super::delete_session_checked(
+                &request.provider_id,
+                &request.session_id,
+                &request.source_path,
+                false,
+                true,
+            )
+        };
+        persist_operation(&journal, &operation).unwrap();
+        assert!(matches!(
+            single().unwrap(),
+            DeleteSessionReply::Deleted { .. }
+        ));
+        assert!(single().unwrap_err().contains("记录已结束"));
+        persist_operation(&journal, &operation).unwrap();
+        let batch = || {
+            super::super::delete_sessions_with_check(std::slice::from_ref(&request), |_| {
+                panic!("index-only retry checked native process")
+            })
+        };
+        let duplicate = super::super::DeleteSessionRequest {
+            resume_only: false,
+            ..request.clone()
+        };
+        let repeated =
+            super::super::delete_sessions_with_check(&[request.clone(), duplicate], |_| {
+                panic!("duplicate index-only retry checked native process")
+            });
+        assert!(repeated.iter().all(|item| item.success));
+        assert!(!batch()[0].success);
+        persist_operation(&journal, &operation).unwrap();
+        let overlap = super::super::DeleteSessionRequest {
+            source_path: leaf
+                .with_extension("jsonl.zst")
+                .to_string_lossy()
+                .into_owned(),
+            resume_only: false,
+            ..request.clone()
+        };
+        let mixed = super::super::delete_sessions_with_check(&[request.clone(), overlap], |_| {
+            panic!("overlapping request must be rejected before checking an Agent")
+        });
+        assert!(mixed[0].success);
+        assert!(mixed[1]
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("独立索引清理记录")));
+        assert!(leaf.exists());
+        TEST_JOURNAL_DIRECTORY.with(|dir| dir.borrow_mut().take());
+    }
+
+    #[test]
+    fn codex_index_only_retry_does_not_touch_native_state_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let journal = temp.path().join("cleanup.json");
+        let (target, leaf, base) = codex_fixture(temp.path());
+        let roots = [temp.path().to_path_buf()];
+        let result = run_codex_at_with_purge(
+            &journal,
+            &target,
+            &[],
+            &roots,
+            |_| Ok(true),
+            |_| Ok(()),
+            (
+                |path: &Path| std::fs::remove_file(path).map_err(|error| error.to_string()),
+                |sources: &[(String, String)]| {
+                    assert!(sources.iter().any(|(_, raw)| codex_batch_path_key(raw)
+                        == codex_batch_path_key(&leaf.to_string_lossy())));
+                    assert!(sources.iter().any(|(_, raw)| codex_batch_path_key(raw)
+                        == codex_batch_path_key(&base.to_string_lossy())));
+                    Err("fixture index write failure".into())
+                },
+            ),
+        )
+        .unwrap();
+        assert!(matches!(result, DeleteSessionReply::CleanupPending { .. }));
+        let result = run_codex_at_with_purge(
+            &journal,
+            &target,
+            &[],
+            &roots,
+            |_| panic!("an index-only retry must skip the native Codex lookup"),
+            |_| panic!("an index-only retry must skip the native Codex index"),
+            (
+                |_: &Path| panic!("an index-only retry must skip native file deletion"),
+                |sources: &[(String, String)]| {
+                    assert!(!sources.is_empty());
+                    Ok(())
+                },
+            ),
+        )
+        .unwrap();
+        assert!(matches!(result, DeleteSessionReply::Deleted { .. }));
+        assert!(!journal.exists());
+    }
+
+    #[test]
     fn failed_cleanup_is_durable_and_successful_retry_removes_journal() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("operation.json");
@@ -1931,19 +3214,24 @@ mod tests {
         assert_eq!(saved.targets[0].source_path, target.source_path);
         // The retry scan no longer contains the historical file, but the
         // original plan must still include it and permit a missing primary.
+        let mut resumed = Vec::new();
         run_at(
             &path,
             &target,
             &[],
-            |_| Ok(()),
             |plan| {
                 assert_eq!(plan.len(), 2);
-                assert!(plan.iter().all(|item| item.cleanup_pending));
                 assert_eq!(plan[1].source_path.as_deref(), Some("historical.jsonl"));
-                Ok(DeleteSessionReply::Deleted { warnings: vec![] })
+                Ok(())
+            },
+            |item| {
+                assert!(item.cleanup_pending);
+                resumed.push(item.source_path.as_deref().unwrap().to_owned());
+                Ok(true)
             },
         )
         .unwrap();
+        assert_eq!(resumed, ["missing.jsonl", "historical.jsonl"]);
         assert!(!path.exists());
     }
     #[test]

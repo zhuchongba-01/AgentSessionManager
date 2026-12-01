@@ -1,5 +1,6 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import type {
+  BlockTextSnapshot,
   ContentRef,
   ContentSearchResult,
   ImageRef,
@@ -14,11 +15,13 @@ export interface BlockContent {
   totalLen: number;
   truncated: boolean;
   nextOffset?: number;
+  contentIdentity?: string;
 }
 
 export interface BlockContentPage {
   offset?: number;
   limit?: number;
+  snapshot?: BlockTextSnapshot;
 }
 
 export interface DeleteSessionOptions {
@@ -26,6 +29,7 @@ export interface DeleteSessionOptions {
   sessionId: string;
   sourcePath: string;
   includeProject?: boolean;
+  resumeOnly?: boolean;
 }
 
 /** 后端 `TranscriptChunk` 的分块消息，字段一一对应。 */
@@ -48,6 +52,7 @@ export type DeleteSessionReply =
 
 export interface DeleteSessionResult extends DeleteSessionOptions {
   success: boolean;
+  cleanupPending?: boolean;
   error?: string;
   warnings?: string[];
 }
@@ -94,6 +99,7 @@ export const sessionsApi = {
       contentRef,
       offset: page.offset,
       limit: page.limit,
+      snapshot: page.snapshot,
     });
   },
 
@@ -295,6 +301,7 @@ export const sessionsApi = {
       sessionId,
       sourcePath,
       includeProject,
+      ...(options.resumeOnly && { resumeOnly: true }),
     });
   },
 
@@ -304,8 +311,14 @@ export const sessionsApi = {
     return await invoke("delete_sessions", { items });
   },
 
-  async syncContentIndex(): Promise<SessionIndexStatus> {
-    return await invoke<SessionIndexStatus>("sync_session_index");
+  async getContentIndexGeneration(): Promise<number> {
+    return await invoke<number>("get_session_index_generation");
+  },
+
+  async syncContentIndex(generation: number): Promise<SessionIndexStatus> {
+    return await invoke<SessionIndexStatus>("sync_session_index", {
+      generation,
+    });
   },
 
   async searchContent(

@@ -72,8 +72,8 @@ export const SessionQuestion = memo(function SessionQuestion({
   forceExpanded,
 }: SessionQuestionProps) {
   const { t } = useTranslation();
-  const { searchQuery, onCopy } = useReaderContext();
-  const { copied, triggerCopied } = useCopiedFeedback();
+  const { searchQuery, onCopy, sessionScope } = useReaderContext();
+  const { copied, confirmCopy } = useCopiedFeedback(sessionScope);
   const [expanded, setExpanded] = useState(false);
   const text = question.text;
   const long = text.length > COLLAPSE_THRESHOLD;
@@ -102,15 +102,16 @@ export const SessionQuestion = memo(function SessionQuestion({
               aria-label={t("sessionManager.copyQuestion", {
                 defaultValue: "复制这条提问",
               })}
-              onClick={() => {
-                triggerCopied();
-                onCopy(
-                  text,
-                  t("sessionManager.messageCopied", {
-                    defaultValue: "已复制这条消息",
-                  }),
-                );
-              }}
+              onClick={() =>
+                void confirmCopy(() =>
+                  onCopy(
+                    text,
+                    t("sessionManager.messageCopied", {
+                      defaultValue: "已复制这条消息",
+                    }),
+                  ),
+                )
+              }
               className={cn(
                 rowIconButton,
                 "h-5 w-5 group-hover/question:opacity-100",

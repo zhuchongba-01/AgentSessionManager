@@ -327,7 +327,7 @@ impl TranscriptBuilder {
             return;
         }
         let block = summary_event_block(EventKind::Compaction, &summary, || {
-            Some(line.content_ref("/message/content"))
+            matches!(content, RawContent::Text(_)).then(|| line.content_ref("/message/content"))
         });
         if let Some(last) = self.drafts.last_mut() {
             if let [event @ SessionBlock::Event {

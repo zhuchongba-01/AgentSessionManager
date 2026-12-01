@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import type { SessionMeta } from "@/types";
@@ -6,16 +6,23 @@ import { getSessionKey } from "./utils";
 
 const PAGE_SIZE = 100;
 
+export interface SessionLocateRequest {
+  key: string;
+  onLocated: () => void;
+}
+
 /** Bound DOM size even when a provider has years of session history. */
 export function SessionRows({
   sessions,
   selectedKey,
   resetKey,
+  locateRequest,
   renderItem,
 }: {
   sessions: SessionMeta[];
   selectedKey?: string | null;
   resetKey?: string;
+  locateRequest?: SessionLocateRequest | null;
   renderItem: (session: SessionMeta) => ReactNode;
 }) {
   const { t } = useTranslation();
@@ -47,6 +54,27 @@ export function SessionRows({
 
   const lastPage = Math.max(0, Math.ceil(sessions.length / PAGE_SIZE) - 1);
   const visiblePage = Math.min(page, lastPage);
+  useEffect(() => {
+    if (!locateRequest || locateRequest.key !== selectedKey) return;
+    const index = sessions.findIndex(
+      (session) => getSessionKey(session) === locateRequest.key,
+    );
+    if (index < 0) return;
+    const targetPage = Math.floor(index / PAGE_SIZE);
+    if (visiblePage !== targetPage) {
+      setPage(targetPage);
+      return;
+    }
+
+    const frame = requestAnimationFrame(() => {
+      document
+        .querySelector<HTMLElement>(".asm-list .asm-session-item.is-selected")
+        ?.scrollIntoView?.({ block: "center", behavior: "smooth" });
+      locateRequest.onLocated();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [locateRequest, selectedKey, sessions, visiblePage]);
+
   const prevLabel = t("sessionManager.prevPage", { defaultValue: "上一页" });
   const nextLabel = t("sessionManager.nextPage", { defaultValue: "下一页" });
 

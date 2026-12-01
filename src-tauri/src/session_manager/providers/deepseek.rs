@@ -2750,12 +2750,14 @@ mod tests {
                 session_id: "session-parent".into(),
                 source_path: parent.to_string_lossy().to_string(),
                 include_project: false,
+                resume_only: false,
             },
             DeleteSessionRequest {
                 provider_id: PROVIDER_ID.into(),
                 session_id: "session-child".into(),
                 source_path: child.to_string_lossy().to_string(),
                 include_project: false,
+                resume_only: false,
             },
         ];
         assert_eq!(deletion_order(&requests, &[0, 1]), vec![1, 0]);

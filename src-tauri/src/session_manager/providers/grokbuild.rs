@@ -1311,12 +1311,14 @@ mod tests {
                 session_id: "session-parent".into(),
                 source_path: "parent".into(),
                 include_project: false,
+                resume_only: false,
             },
             DeleteSessionRequest {
                 provider_id: "grokbuild".into(),
                 session_id: "session-child".into(),
                 source_path: "child".into(),
                 include_project: false,
+                resume_only: false,
             },
         ];
         let relations = HashMap::from([("session-child".into(), "session-parent".into())]);

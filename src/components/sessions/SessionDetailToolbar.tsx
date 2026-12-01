@@ -30,6 +30,8 @@ export interface SessionDetailToolbarProps {
   selectionMode: boolean;
   deletableFilteredCount: number;
   hasMessages: boolean;
+  markdownDisabled: boolean;
+  markdownScope: string;
   hasAnyChanges: boolean;
   collapsibleTurnCount: number;
   areAllTimelinesExpanded: boolean;
@@ -41,7 +43,7 @@ export interface SessionDetailToolbarProps {
   onEnterSelectionMode?: () => void;
   onSelectReaderViewMode: (mode: SessionReaderViewMode) => void;
   onToggleExpandAllTimelines: () => void;
-  onCopyMarkdown: () => void;
+  onCopyMarkdown: () => boolean | Promise<boolean>;
   onExportMarkdown: () => void;
   onToggleDetailSearch: () => void;
   onToggleOutline: () => void;
@@ -52,6 +54,8 @@ export const SessionDetailToolbar = memo(function SessionDetailToolbar({
   selectionMode,
   deletableFilteredCount,
   hasMessages,
+  markdownDisabled,
+  markdownScope,
   hasAnyChanges,
   collapsibleTurnCount,
   areAllTimelinesExpanded,
@@ -69,13 +73,7 @@ export const SessionDetailToolbar = memo(function SessionDetailToolbar({
   onToggleOutline,
 }: SessionDetailToolbarProps) {
   const { t } = useTranslation();
-  const { copied: mdCopied, triggerCopied: triggerMdCopied } =
-    useCopiedFeedback();
-
-  const handleCopyClick = () => {
-    triggerMdCopied();
-    onCopyMarkdown();
-  };
+  const { copied: mdCopied, confirmCopy } = useCopiedFeedback(markdownScope);
 
   return (
     <div className="asm-detail-toolbar">
@@ -208,7 +206,8 @@ export const SessionDetailToolbar = memo(function SessionDetailToolbar({
                 aria-label={t("sessionManager.copyMarkdown", {
                   defaultValue: "复制 Markdown",
                 })}
-                onClick={handleCopyClick}
+                onClick={() => void confirmCopy(onCopyMarkdown)}
+                disabled={markdownDisabled}
               >
                 {mdCopied ? (
                   <Check className="size-3.5" />
@@ -232,6 +231,7 @@ export const SessionDetailToolbar = memo(function SessionDetailToolbar({
                   defaultValue: "导出 .md",
                 })}
                 onClick={onExportMarkdown}
+                disabled={markdownDisabled}
               >
                 <Download className="size-3.5" aria-hidden="true" />
                 <span>

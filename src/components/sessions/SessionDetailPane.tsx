@@ -42,6 +42,7 @@ import { extractErrorMessage } from "@/utils/errorUtils";
 import { getAgentReaderStyle } from "./reader/agentStyles";
 import { ReaderContext, type ReaderContextValue } from "./reader/context";
 import {
+  prepareMarkdownTurns,
   saveMarkdownFile,
   transcriptToMarkdown,
   turnToMarkdown,
@@ -197,7 +198,7 @@ export interface SessionDetailPaneProps {
   onToggleSelectAll?: () => void;
   onBatchDelete: () => void;
   onSingleDelete: (session: SessionMeta) => void;
-  onCopy: (text: string, successMessage: string) => void;
+  onCopy: (text: string, successMessage: string) => boolean | Promise<boolean>;
   onCopyMessage: (content: string) => void;
   onCopyCode: (code: string) => Promise<void> | void;
   onOpenUrl?: (url: string) => void;
@@ -239,9 +240,6 @@ export function SessionDetailPane({
 }: SessionDetailPaneProps) {
   const { t } = useTranslation();
   const rt = useReaderT();
-  const idCopied = useCopiedFeedback();
-  const dirCopied = useCopiedFeedback();
-  const srcCopied = useCopiedFeedback();
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const scrollMemoryRef = useRef<Map<string, number>>(new Map());
   const pendingScrollRestoreKeyRef = useRef<string | null>(null);
@@ -296,8 +294,27 @@ export function SessionDetailPane({
   }, []);
 
   const sessionScopeKey = `${selectedKey ?? ""}\u0000${messageRevision}`;
+  const idCopied = useCopiedFeedback(sessionScopeKey);
+  const dirCopied = useCopiedFeedback(sessionScopeKey);
+  const srcCopied = useCopiedFeedback(sessionScopeKey);
   const currentSessionScopeRef = useRef(sessionScopeKey);
   currentSessionScopeRef.current = sessionScopeKey;
+  const markdownRequest = useRef<{
+    scope: string;
+    controller: AbortController;
+  } | null>(null);
+  const [markdownBusyScope, setMarkdownBusyScope] = useState<string | null>(
+    null,
+  );
+  useEffect(
+    () => () => {
+      if (markdownRequest.current?.scope === sessionScopeKey) {
+        markdownRequest.current.controller.abort();
+        markdownRequest.current = null;
+      }
+    },
+    [sessionScopeKey],
+  );
 
   const [expandedContentState, setExpandedContentState] = useState<{
     scope: string;
@@ -962,29 +979,79 @@ export function SessionDetailPane({
   );
 
   const handleCopyTurn = useCallback(
-    (turnKey: string) => {
+    async (turnKey: string) => {
+      if (isFetchingMessages || !selectedSession) return false;
       const turn = displayedTurns.find((item) => item.key === turnKey);
-      if (!turn) return;
-      onCopy(
-        turnToMarkdown(turn, exportOptions),
-        t("sessionManager.turnCopied", { defaultValue: "已复制本轮对话" }),
+      if (!turn) return false;
+      const turnMessages = displayedMessages.slice(
+        turn.firstMessageIndex,
+        turn.lastMessageIndex + 1,
       );
-    },
-    [displayedTurns, exportOptions, onCopy, t],
-  );
+      const needsHydration = turnMessages.some(
+        (msg) =>
+          Boolean(msg.truncated) ||
+          Boolean(
+            msg.blocks?.some(
+              (b) =>
+                (b.type === "text" ||
+                  b.type === "event" ||
+                  b.type === "thinking") &&
+                Boolean(b.full || ("fullSnapshot" in b && b.fullSnapshot)),
+            ),
+          ),
+      );
+      if (!needsHydration) {
+        return onCopy(
+          turnToMarkdown(turn, exportOptions),
+          t("sessionManager.turnCopied", { defaultValue: "已复制本轮对话" }),
+        );
+      }
 
-  const handleCopyMarkdown = useCallback(() => {
-    const turnsToExport =
-      displayedTurns.length > 0 ? displayedTurns : fullTurns;
-    if (!selectedSession || turnsToExport.length === 0) return;
-    const title = formatSessionTitle(selectedSession);
-    onCopy(
-      transcriptToMarkdown(title, turnsToExport, exportOptions),
-      t("sessionManager.markdownCopied", {
-        defaultValue: "已复制会话 Markdown",
-      }),
-    );
-  }, [displayedTurns, exportOptions, fullTurns, onCopy, selectedSession, t]);
+      const scope = sessionScopeKey;
+      const controller = new AbortController();
+      try {
+        const [hydratedTurn] = await prepareMarkdownTurns(
+          turnMessages,
+          [turn],
+          exportOptions,
+          {
+            providerId: selectedSession.providerId,
+            sourcePath: selectedSession.sourcePath ?? undefined,
+            loadMessage: onLoadFullContent,
+            signal: controller.signal,
+          },
+        );
+        if (currentSessionScopeRef.current !== scope || !hydratedTurn) {
+          return false;
+        }
+        return await onCopy(
+          turnToMarkdown(hydratedTurn, exportOptions),
+          t("sessionManager.turnCopied", { defaultValue: "已复制本轮对话" }),
+        );
+      } catch (error) {
+        if (currentSessionScopeRef.current === scope) {
+          toast.error(
+            t("sessionManager.copyMarkdownFailed", {
+              defaultValue: "复制 Markdown 失败：{{error}}",
+              error: extractErrorMessage(error),
+            }),
+          );
+        }
+        return false;
+      }
+    },
+    [
+      displayedMessages,
+      displayedTurns,
+      exportOptions,
+      isFetchingMessages,
+      onCopy,
+      onLoadFullContent,
+      selectedSession,
+      sessionScopeKey,
+      t,
+    ],
+  );
 
   const revealableProjectDir = useMemo(
     () => extractRevealableLocalPath(selectedSession?.projectDir),
@@ -995,38 +1062,97 @@ export function SessionDetailPane({
     [selectedSession?.sourcePath],
   );
 
-  const handleExportMarkdown = useCallback(async () => {
-    const turnsToExport =
-      displayedTurns.length > 0 ? displayedTurns : fullTurns;
-    if (!selectedSession || turnsToExport.length === 0) return;
-    const title = formatSessionTitle(selectedSession);
-    const filename = sanitizeMarkdownFilename(title, selectedSession.sessionId);
-    try {
-      const saved = await saveMarkdownFile(
-        filename,
-        transcriptToMarkdown(title, turnsToExport, exportOptions),
-        revealableProjectDir ?? undefined,
-      );
-      if (saved) {
-        onNotifyExport?.(saved);
+  const handleMarkdown = useCallback(
+    async (action: "copy" | "save") => {
+      if (
+        isFetchingMessages ||
+        !selectedSession ||
+        displayedTurns.length === 0 ||
+        markdownRequest.current?.scope === sessionScopeKey
+      )
+        return false;
+
+      markdownRequest.current?.controller.abort();
+      const request = {
+        scope: sessionScopeKey,
+        controller: new AbortController(),
+      };
+      markdownRequest.current = request;
+      setMarkdownBusyScope(request.scope);
+      const { signal } = request.controller;
+      const isCurrent = () =>
+        !signal.aborted && currentSessionScopeRef.current === request.scope;
+      try {
+        const turns = await prepareMarkdownTurns(
+          displayedMessages,
+          displayedTurns,
+          exportOptions,
+          {
+            providerId: selectedSession.providerId,
+            sourcePath: selectedSession.sourcePath ?? undefined,
+            loadMessage: onLoadFullContent,
+            signal,
+          },
+        );
+        if (!isCurrent()) return false;
+        const title = formatSessionTitle(selectedSession);
+        const content = transcriptToMarkdown(title, turns, exportOptions);
+        if (action === "copy") {
+          return await onCopy(
+            content,
+            t("sessionManager.markdownCopied", {
+              defaultValue: "已复制会话 Markdown",
+            }),
+          );
+        }
+        const filename = sanitizeMarkdownFilename(
+          title,
+          selectedSession.sessionId,
+        );
+        const saved = await saveMarkdownFile(
+          filename,
+          content,
+          revealableProjectDir ?? undefined,
+        );
+        if (saved) onNotifyExport?.(saved);
+        return Boolean(saved);
+      } catch (error) {
+        if (isCurrent()) {
+          const detail = extractErrorMessage(error);
+          toast.error(
+            action === "save"
+              ? t("sessionManager.exportFailed", {
+                  defaultValue: "导出失败：{{error}}",
+                  error: detail,
+                })
+              : t("sessionManager.copyMarkdownFailed", {
+                  defaultValue: "复制 Markdown 失败：{{error}}",
+                  error: detail,
+                }),
+          );
+        }
+        return false;
+      } finally {
+        if (markdownRequest.current === request) {
+          markdownRequest.current = null;
+          setMarkdownBusyScope(null);
+        }
       }
-    } catch (error) {
-      toast.error(
-        t("sessionManager.exportFailed", {
-          defaultValue: "导出失败：{{error}}",
-          error: extractErrorMessage(error),
-        }),
-      );
-    }
-  }, [
-    displayedTurns,
-    exportOptions,
-    fullTurns,
-    onNotifyExport,
-    revealableProjectDir,
-    selectedSession,
-    t,
-  ]);
+    },
+    [
+      displayedMessages,
+      displayedTurns,
+      exportOptions,
+      isFetchingMessages,
+      onCopy,
+      onLoadFullContent,
+      onNotifyExport,
+      revealableProjectDir,
+      selectedSession,
+      sessionScopeKey,
+      t,
+    ],
+  );
 
   const handleScrollContainerScroll = useCallback(
     (event: UIEvent<HTMLDivElement>) => {
@@ -1073,6 +1199,7 @@ export function SessionDetailPane({
       style,
       appName: selectedProviderLabel,
       searchQuery: activeQuery || undefined,
+      sessionScope: sessionScopeKey,
       onCopy,
       onOpenUrl,
       onRevealPath,
@@ -1086,6 +1213,7 @@ export function SessionDetailPane({
       selectedSession?.projectDir,
       selectedSession?.providerId,
       selectedSession?.sourcePath,
+      sessionScopeKey,
       style,
     ],
   );
@@ -1316,6 +1444,12 @@ export function SessionDetailPane({
           selectionMode={selectionMode}
           deletableFilteredCount={deletableFilteredCount}
           hasMessages={baseMessages.length > 0}
+          markdownDisabled={
+            isFetchingMessages ||
+            (markdownBusyScope === sessionScopeKey &&
+              markdownRequest.current?.scope === sessionScopeKey)
+          }
+          markdownScope={sessionScopeKey}
           hasAnyChanges={hasAnyChanges}
           collapsibleTurnCount={collapsibleTurnCount}
           areAllTimelinesExpanded={areAllTimelinesExpanded}
@@ -1331,8 +1465,8 @@ export function SessionDetailPane({
           onEnterSelectionMode={onEnterSelectionMode}
           onSelectReaderViewMode={handleSelectReaderViewMode}
           onToggleExpandAllTimelines={handleToggleExpandAllTimelines}
-          onCopyMarkdown={handleCopyMarkdown}
-          onExportMarkdown={() => void handleExportMarkdown()}
+          onCopyMarkdown={() => handleMarkdown("copy")}
+          onExportMarkdown={() => void handleMarkdown("save")}
           onToggleDetailSearch={handleToggleDetailSearch}
           onToggleOutline={handleToggleOutline}
         />
@@ -1451,15 +1585,17 @@ export function SessionDetailPane({
                           </Button>
                         </TooltipTrigger>
                         <TooltipContent>
-                          {selectedSessionChildCount > 0
-                            ? t("sessionManager.deleteWithChildrenTooltip", {
-                                defaultValue:
-                                  "永久删除右侧这一条会话及其 {{count}} 个子会话；范围可以在确认框里改",
-                                count: selectedSessionChildCount,
-                              })
-                            : t("sessionManager.deleteTooltip", {
-                                defaultValue: "仅永久删除右侧这一条会话记录",
-                              })}
+                          {selectedSession.cleanupPending
+                            ? t("sessionManager.resumeCleanupMessage")
+                            : selectedSessionChildCount > 0
+                              ? t("sessionManager.deleteWithChildrenTooltip", {
+                                  defaultValue:
+                                    "永久删除右侧这一条会话及其 {{count}} 个子会话；范围可以在确认框里改",
+                                  count: selectedSessionChildCount,
+                                })
+                              : t("sessionManager.deleteTooltip", {
+                                  defaultValue: "仅永久删除右侧这一条会话记录",
+                                })}
                         </TooltipContent>
                       </Tooltip>
                     </>
@@ -1479,15 +1615,16 @@ export function SessionDetailPane({
                   <TooltipTrigger asChild>
                     <button
                       type="button"
-                      onClick={() => {
-                        idCopied.triggerCopied();
-                        onCopy(
-                          selectedSession.sessionId,
-                          t("sessionManager.sessionIdCopied", {
-                            defaultValue: "已复制会话 ID",
-                          }),
-                        );
-                      }}
+                      onClick={() =>
+                        void idCopied.confirmCopy(() =>
+                          onCopy(
+                            selectedSession.sessionId,
+                            t("sessionManager.sessionIdCopied", {
+                              defaultValue: "已复制会话 ID",
+                            }),
+                          ),
+                        )
+                      }
                       className="asm-chip asm-chip-mono"
                     >
                       {idCopied.copied ? (
@@ -1517,15 +1654,16 @@ export function SessionDetailPane({
                       <TooltipTrigger asChild>
                         <button
                           type="button"
-                          onClick={() => {
-                            dirCopied.triggerCopied();
-                            onCopy(
-                              selectedSession.projectDir!,
-                              t("sessionManager.projectDirCopied", {
-                                defaultValue: "目录已复制",
-                              }),
-                            );
-                          }}
+                          onClick={() =>
+                            void dirCopied.confirmCopy(() =>
+                              onCopy(
+                                selectedSession.projectDir!,
+                                t("sessionManager.projectDirCopied", {
+                                  defaultValue: "目录已复制",
+                                }),
+                              ),
+                            )
+                          }
                           className={cn(
                             "asm-chip asm-chip-mono",
                             revealableProjectDir &&
@@ -1580,16 +1718,17 @@ export function SessionDetailPane({
                       <TooltipTrigger asChild>
                         <button
                           type="button"
-                          onClick={() => {
-                            srcCopied.triggerCopied();
-                            onCopy(
-                              revealableSourcePath ??
-                                selectedSession.sourcePath!,
-                              t("sessionManager.sourcePathCopied", {
-                                defaultValue: "原始文件已复制",
-                              }),
-                            );
-                          }}
+                          onClick={() =>
+                            void srcCopied.confirmCopy(() =>
+                              onCopy(
+                                revealableSourcePath ??
+                                  selectedSession.sourcePath!,
+                                t("sessionManager.sourcePathCopied", {
+                                  defaultValue: "原始文件已复制",
+                                }),
+                              ),
+                            )
+                          }
                           className={cn(
                             "asm-chip asm-chip-mono asm-chip-source",
                             revealableSourcePath &&

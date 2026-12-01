@@ -90,7 +90,7 @@ export interface SessionFinalReplyProps {
   /** 本轮是否已有时间线摘要行；无时间线时在底部展示耗时/Token/费用 */
   hasTimeline?: boolean;
   turnKey?: string;
-  onCopyTurn?: (turnKey: string) => void;
+  onCopyTurn?: (turnKey: string) => boolean | Promise<boolean>;
 }
 
 /**
@@ -107,9 +107,9 @@ export const SessionFinalReply = memo(function SessionFinalReply({
 }: SessionFinalReplyProps) {
   const { t } = useTranslation();
   const rt = useReaderT();
-  const { projectDir, searchQuery, onCopy } = useReaderContext();
-  const replyCopied = useCopiedFeedback();
-  const turnCopied = useCopiedFeedback();
+  const { projectDir, searchQuery, onCopy, sessionScope } = useReaderContext();
+  const replyCopied = useCopiedFeedback(sessionScope);
+  const turnCopied = useCopiedFeedback(sessionScope);
   const [expanded, setExpanded] = useState(false);
   const text = final.text;
   const long = text.length > COLLAPSE_THRESHOLD;
@@ -167,15 +167,16 @@ export const SessionFinalReply = memo(function SessionFinalReply({
               aria-label={t("sessionManager.copyReply", {
                 defaultValue: "复制这条回复",
               })}
-              onClick={() => {
-                replyCopied.triggerCopied();
-                onCopy(
-                  text,
-                  t("sessionManager.messageCopied", {
-                    defaultValue: "已复制这条消息",
-                  }),
-                );
-              }}
+              onClick={() =>
+                void replyCopied.confirmCopy(() =>
+                  onCopy(
+                    text,
+                    t("sessionManager.messageCopied", {
+                      defaultValue: "已复制这条消息",
+                    }),
+                  ),
+                )
+              }
               className={cn(
                 rowIconButton,
                 "group-hover/final:opacity-100",
@@ -201,10 +202,9 @@ export const SessionFinalReply = memo(function SessionFinalReply({
             <button
               type="button"
               aria-label={rt("copyTurn")}
-              onClick={() => {
-                turnCopied.triggerCopied();
-                onCopyTurn(turnKey);
-              }}
+              onClick={() =>
+                void turnCopied.confirmCopy(() => onCopyTurn(turnKey))
+              }
               className={cn(
                 rowIconButton,
                 "group-hover/final:opacity-100",

@@ -67,6 +67,8 @@ pub struct DeleteSessionRequest {
     pub source_path: String,
     #[serde(default)]
     pub include_project: bool,
+    #[serde(default)]
+    pub resume_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -76,6 +78,8 @@ pub struct DeleteSessionOutcome {
     pub session_id: String,
     pub source_path: String,
     pub success: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cleanup_pending: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -566,6 +570,7 @@ pub fn delete_session_checked(
     session_id: &str,
     source_path: &str,
     include_project: bool,
+    resume_only: bool,
 ) -> Result<DeleteSessionReply, String> {
     if include_project {
         return Err("会话清理不再删除项目目录；请使用文件管理器单独处理项目文件".into());
@@ -573,6 +578,12 @@ pub fn delete_session_checked(
     let _guard = deletion::DELETE_LOCK
         .lock()
         .map_err(|_| "清理锁不可用，请重启管理器")?;
+    if let Some(reply) =
+        deletion::resume_index_cleanup(provider_id, session_id, source_path, resume_only)?
+    {
+        cache::global().clear();
+        return Ok(reply);
+    }
     deletion::ensure_agent_stopped(provider_id)?;
     deletion::ensure_pending_journals_healthy(Some(provider_id))?;
     let sessions = scan_sessions();
@@ -589,14 +600,40 @@ pub fn delete_session_checked(
         validate_codex_sqlite_home_preflight()?;
         deletion::run_codex(target, &sessions, &roots)
     } else {
-        deletion::run(target, &sessions, preflight_deletion, |plan| {
-            delete_session_in_snapshot(provider_id, session_id, source_path, include_project, plan)
-        })
+        run_provider_deletion(target, &sessions)
     };
-    // 删除会级联清理同 ID 的历史副本与索引，正文缓存整体作废
     cache::global().clear();
-    let _ = search_index::remove_indexed_sources(&[(provider_id, source_path)]);
     reply
+}
+
+fn run_provider_deletion(
+    target: &SessionMeta,
+    sessions: &[SessionMeta],
+) -> Result<DeleteSessionReply, String> {
+    if target.provider_id == "gemini" {
+        let root = provider_roots("gemini")?
+            .into_iter()
+            .find(|root| root.exists())
+            .ok_or("Gemini CLI 会话根目录不存在")?;
+        return deletion::run_gemini(target, &root);
+    }
+    deletion::run(target, sessions, preflight_deletion, |item| {
+        let provider = &item.provider_id;
+        let source = item.source_path.as_deref().ok_or("缺少会话来源")?;
+        delete_snapshot_source(provider, source, Some(item), || {
+            delete_session_record(provider, &item.session_id, source, false)
+        })
+    })
+}
+
+fn purge_deleted_index_sources(sources: &[(String, String)]) -> Result<(), String> {
+    let sources: Vec<_> = sources
+        .iter()
+        .map(|(provider, path)| (provider.as_str(), path.as_str()))
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .collect();
+    search_index::remove_indexed_sources(&sources)
 }
 
 /// 清理计划里的这一条目是否已经不需要（也无法）预检。
@@ -747,12 +784,14 @@ fn preflight_grok_deletion(plan: &[SessionMeta], roots: &[PathBuf]) -> Result<()
 
 /// 在预扫描的会话快照上执行删除。批量删除共用一次扫描，避免 N 项删除
 /// 触发 N 次全量磁盘扫描。
+#[cfg(test)]
 fn delete_session_in_snapshot(
     provider_id: &str,
     session_id: &str,
     source_path: &str,
     include_project: bool,
     sessions: &[SessionMeta],
+    removed_sources: &mut Vec<(String, String)>,
 ) -> Result<DeleteSessionReply, String> {
     delete_session_in_snapshot_with(
         provider_id,
@@ -760,10 +799,35 @@ fn delete_session_in_snapshot(
         source_path,
         include_project,
         sessions,
-        delete_session_record,
+        |provider, session_id, path, include_project| {
+            let result = delete_session_record(provider, session_id, path, include_project);
+            record_deleted_source(provider, path, &result, removed_sources);
+            result
+        },
     )
 }
 
+#[cfg(test)]
+fn record_deleted_source(
+    provider_id: &str,
+    source_path: &str,
+    result: &Result<bool, String>,
+    removed_sources: &mut Vec<(String, String)>,
+) {
+    let path = Path::new(source_path);
+    // Some adapters remove the file first and then fail while cleaning sidecars
+    // or native indexes. Only a confirmed missing file counts as removed here.
+    let source_missing = || {
+        path.is_absolute()
+            && std::fs::symlink_metadata(path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    };
+    if matches!(result, Ok(true)) || source_missing() {
+        removed_sources.push((provider_id.to_owned(), source_path.to_owned()));
+    }
+}
+
+#[cfg(test)]
 fn delete_session_in_snapshot_with<F>(
     provider_id: &str,
     session_id: &str,
@@ -812,28 +876,9 @@ where
     {
         codex::cleanup_after_delete(session_id)?;
     }
-    // DeepSeek, Grok, and Claude (for sessions-index.json ghosts and sidecar
-    // retries) finish index/sidecar cleanup even after the primary `.jsonl`
-    // source is gone, so they must reach `delete_session_record`.
-    let missing_file = matches!(provider_id, "codex" | "pi") && !Path::new(source_path).exists();
-    let unexpectedly_missing = (matches!(
-        provider_id,
-        "claude" | "gemini" | "copilot" | "codebuddy" | "kimi" | "openclaw"
-    ) || (provider_id == "workbuddy"
-        && !source_path.starts_with("sqlite-workbuddy:")))
-        && !Path::new(source_path).exists()
-        && !selected.is_some_and(|item| item.cleanup_pending || item.residual);
-    let deleted = if unexpectedly_missing {
-        return Err("会话文件已消失，请重新扫描".into());
-    } else if missing_file {
-        if selected.is_some_and(|item| item.cleanup_pending || item.residual) {
-            true
-        } else {
-            return Err("会话文件已消失，请重新扫描".into());
-        }
-    } else {
-        delete_record(provider_id, session_id, source_path, false)?
-    };
+    let deleted = delete_snapshot_source(provider_id, source_path, selected, || {
+        delete_record(provider_id, session_id, source_path, false)
+    })?;
     let mut warnings = Vec::new();
 
     // Deleting a current conversation means deleting that conversation as a
@@ -860,6 +905,40 @@ where
     )
 }
 
+fn delete_snapshot_source(
+    provider: &str,
+    source: &str,
+    selected: Option<&SessionMeta>,
+    delete: impl FnOnce() -> Result<bool, String>,
+) -> Result<bool, String> {
+    let pending = selected.is_some_and(|item| item.cleanup_pending);
+    let residual = selected.is_some_and(|item| item.residual);
+    if matches!(provider, "codex" | "pi" | "deepseek")
+        && residual
+        && !pending
+        && !Path::new(source).exists()
+    {
+        return Ok(false);
+    }
+    if matches!(provider, "codex" | "pi") && !Path::new(source).exists() {
+        return if pending {
+            Ok(true)
+        } else {
+            Err("会话文件已消失，请重新扫描".into())
+        };
+    }
+    let expects_file = matches!(
+        provider,
+        "claude" | "gemini" | "copilot" | "codebuddy" | "kimi" | "openclaw"
+    ) || (provider == "workbuddy" && !source.starts_with("sqlite-workbuddy:"));
+    if expects_file && !pending && !residual && !Path::new(source).exists() {
+        return Err("会话文件已消失，请重新扫描".into());
+    }
+    // Several adapters finish sidecar/native index cleanup after the source has disappeared.
+    delete().map(|removed| removed || pending)
+}
+
+#[cfg(test)]
 fn collect_related_residual_sources(
     sessions: &[SessionMeta],
     provider_id: &str,
@@ -931,6 +1010,72 @@ where
             Err("清理锁不可用，请重启管理器".into())
         });
     }
+    let mut native = Vec::new();
+    let mut outcomes = Vec::with_capacity(requests.len());
+    // Preserve an index-only result for duplicate targets even after the first
+    // request removes its journal. A later duplicate must never start a deletion.
+    let mut index_results = std::collections::HashMap::<_, DeleteSessionReply>::new();
+    for request in requests {
+        let key = (
+            &request.provider_id,
+            &request.session_id,
+            &request.source_path,
+        );
+        let reply = if request.include_project {
+            Err("批量清理不删除项目目录".into())
+        } else if let Some(reply) = index_results.get(&key) {
+            Ok(Some(reply.clone()))
+        } else {
+            deletion::resume_index_cleanup(
+                &request.provider_id,
+                &request.session_id,
+                &request.source_path,
+                request.resume_only,
+            )
+        };
+        let outcome = match reply {
+            Ok(Some(reply)) => {
+                index_results.insert(key, reply.clone());
+                Some(deletion_outcome(request, Ok(reply)))
+            }
+            Ok(None) => {
+                native.push(request.clone());
+                None
+            }
+            Err(error) => Some(deletion_outcome(request, Err(error))),
+        };
+        outcomes.push(outcome);
+    }
+    let mut finished = if native.is_empty() {
+        Vec::new()
+    } else {
+        delete_native_batch(&native, |request| {
+            let overlap = index_results.keys().any(|(provider, session, source)| {
+                **provider == request.provider_id
+                    && **session == request.session_id
+                    && (request.provider_id != "opencode"
+                        || opencode::same_storage(source, &request.source_path))
+            });
+            if overlap {
+                return Err("本批次同一会话有独立索引清理记录，请刷新后再单独处理其他目标".into());
+            }
+            ensure_stopped(&request.provider_id)
+        })
+    }
+    .into_iter();
+    cache::global().clear();
+    outcomes
+        .into_iter()
+        .map(|outcome| {
+            outcome.unwrap_or_else(|| finished.next().expect("one result per native request"))
+        })
+        .collect()
+}
+
+fn delete_native_batch(
+    requests: &[DeleteSessionRequest],
+    mut precheck: impl FnMut(&DeleteSessionRequest) -> Result<(), String>,
+) -> Vec<DeleteSessionOutcome> {
     let all_journals_healthy = deletion::ensure_pending_journals_healthy(None).is_ok();
     if !all_journals_healthy
         && requests
@@ -938,10 +1083,7 @@ where
             .all(|req| deletion::ensure_pending_journals_healthy(Some(&req.provider_id)).is_err())
     {
         return collect_delete_session_outcomes(requests, |request| {
-            if request.include_project {
-                return Err("批量清理不删除项目目录".into());
-            }
-            ensure_stopped(&request.provider_id)?;
+            precheck(request)?;
             deletion::ensure_pending_journals_healthy(Some(&request.provider_id))?;
             Ok(DeleteSessionReply::NotFound)
         });
@@ -960,10 +1102,7 @@ where
         .collect::<Vec<_>>();
     let mut codex_progress = deletion::CodexBatchProgress::default();
     let outcomes = collect_delete_session_outcomes(&ordered, |request| {
-        if request.include_project {
-            return Err("批量清理不删除项目目录".into());
-        }
-        ensure_stopped(&request.provider_id)?;
+        precheck(request)?;
         if !all_journals_healthy {
             deletion::ensure_pending_journals_healthy(Some(&request.provider_id))?;
         }
@@ -981,27 +1120,12 @@ where
                 deletion::run_codex(target, remaining, &roots)
             });
         }
-        deletion::run(target, &sessions, preflight_deletion, |plan| {
-            delete_session_in_snapshot(
-                &request.provider_id,
-                &request.session_id,
-                &request.source_path,
-                false,
-                plan,
-            )
-        })
+        run_provider_deletion(target, &sessions)
     });
     // Keep the API response in the caller's original order despite executing
     // child branches first.
     let mut outcomes = order.into_iter().zip(outcomes).collect::<Vec<_>>();
     outcomes.sort_by_key(|(index, _)| *index);
-    // 批量删除会级联清理同 ID 的历史副本与索引，正文缓存整体作废
-    cache::global().clear();
-    let deleted_sources: Vec<(&str, &str)> = requests
-        .iter()
-        .map(|req| (req.provider_id.as_str(), req.source_path.as_str()))
-        .collect();
-    let _ = search_index::remove_indexed_sources(&deleted_sources);
     outcomes.into_iter().map(|(_, outcome)| outcome).collect()
 }
 
@@ -1224,35 +1348,42 @@ where
 {
     requests
         .iter()
-        .map(|request| {
-            let mut outcome = DeleteSessionOutcome {
-                provider_id: request.provider_id.clone(),
-                session_id: request.session_id.clone(),
-                source_path: request.source_path.clone(),
-                success: false,
-                error: None,
-                warnings: Vec::new(),
-            };
-            match deleter(request) {
-                Ok(DeleteSessionReply::Deleted { warnings }) => {
-                    outcome.success = true;
-                    outcome.warnings = warnings;
-                }
-                // 记录本就不存在：批量场景下目标状态已达成，不算失败。
-                Ok(DeleteSessionReply::NotFound) => {
-                    outcome.success = true;
-                }
-                Ok(DeleteSessionReply::CleanupPending { warnings }) => {
-                    outcome.error = Some("清理未完成，请退出 Agent 后重试".into());
-                    outcome.warnings = warnings;
-                }
-                Err(error) => {
-                    outcome.error = Some(error);
-                }
-            }
-            outcome
-        })
+        .map(|request| deletion_outcome(request, deleter(request)))
         .collect()
+}
+
+fn deletion_outcome(
+    request: &DeleteSessionRequest,
+    reply: Result<DeleteSessionReply, String>,
+) -> DeleteSessionOutcome {
+    let mut outcome = DeleteSessionOutcome {
+        provider_id: request.provider_id.clone(),
+        session_id: request.session_id.clone(),
+        source_path: request.source_path.clone(),
+        success: false,
+        cleanup_pending: false,
+        error: None,
+        warnings: Vec::new(),
+    };
+    match reply {
+        Ok(DeleteSessionReply::Deleted { warnings }) => {
+            outcome.success = true;
+            outcome.warnings = warnings;
+        }
+        // 记录本就不存在：批量场景下目标状态已达成，不算失败。
+        Ok(DeleteSessionReply::NotFound) => {
+            outcome.success = true;
+        }
+        Ok(DeleteSessionReply::CleanupPending { warnings }) => {
+            outcome.cleanup_pending = true;
+            outcome.error = Some("清理未完成，请继续清理".into());
+            outcome.warnings = warnings;
+        }
+        Err(error) => {
+            outcome.error = Some(error);
+        }
+    }
+    outcome
 }
 
 #[cfg(test)]
@@ -1260,6 +1391,38 @@ mod tests {
     use super::*;
     use std::sync::{Mutex, OnceLock};
     use tempfile::tempdir;
+
+    #[test]
+    fn partial_cleanup_invalidates_a_removed_source_and_keeps_existing_sources() {
+        let temp = tempdir().unwrap();
+        let removed = temp.path().join("removed.jsonl");
+        let retained = temp.path().join("retained.jsonl");
+        std::fs::write(&removed, "fixture").unwrap();
+        std::fs::write(&retained, "fixture").unwrap();
+        let removed_path = removed.to_str().unwrap();
+        let retained_path = retained.to_str().unwrap();
+        let target = session_meta("deepseek", "fixture", removed_path, false);
+        let mut removed_sources = Vec::new();
+        let result = delete_session_in_snapshot_with(
+            "deepseek",
+            "fixture",
+            removed_path,
+            false,
+            &[target],
+            |provider, _, path, _| {
+                std::fs::remove_file(&removed).unwrap();
+                let result = Err("native index cleanup failed".to_owned());
+                record_deleted_source(provider, path, &result, &mut removed_sources);
+                result
+            },
+        );
+        assert_eq!(result.unwrap_err(), "native index cleanup failed");
+
+        let error = Err("source was not removed".to_owned());
+        record_deleted_source("deepseek", retained_path, &error, &mut removed_sources);
+        record_deleted_source("opencode", "sqlite:fixture", &error, &mut removed_sources);
+        assert_eq!(removed_sources, [("deepseek".into(), removed_path.into())]);
+    }
 
     fn write_codex_session(path: &Path, session_id: &str) {
         std::fs::write(
@@ -1313,6 +1476,7 @@ mod tests {
                 session_id: session_id.clone(),
                 source_path: path.to_string_lossy().to_string(),
                 include_project: false,
+                resume_only: false,
             });
             files.push(path);
         }
@@ -1758,6 +1922,7 @@ mod tests {
                 // 这正是要固定住的保底行为
                 source_path: format!("/nonexistent/{index}.jsonl"),
                 include_project: false,
+                resume_only: false,
             })
             .collect::<Vec<_>>();
 
@@ -1839,24 +2004,28 @@ mod tests {
                 session_id: "s1".to_string(),
                 source_path: "/tmp/s1".to_string(),
                 include_project: false,
+                resume_only: false,
             },
             DeleteSessionRequest {
                 provider_id: "claude".to_string(),
                 session_id: "s2".to_string(),
                 source_path: "/tmp/s2".to_string(),
                 include_project: false,
+                resume_only: false,
             },
             DeleteSessionRequest {
                 provider_id: "gemini".to_string(),
                 session_id: "s3".to_string(),
                 source_path: "/tmp/s3".to_string(),
                 include_project: false,
+                resume_only: false,
             },
             DeleteSessionRequest {
                 provider_id: "codex".to_string(),
                 session_id: "s4".to_string(),
                 source_path: "/tmp/s4".to_string(),
                 include_project: false,
+                resume_only: false,
             },
         ];
 
@@ -1899,9 +2068,15 @@ mod tests {
         std::fs::write(&sentinel, "keep").unwrap();
         let mut target = session_meta("codex", "thread-1", "missing.jsonl", false);
         target.project_dir = Some(project.path().to_string_lossy().into_owned());
-        let error =
-            delete_session_in_snapshot("codex", "thread-1", "missing.jsonl", true, &[target])
-                .expect_err("legacy directory deletion must be rejected");
+        let error = delete_session_in_snapshot(
+            "codex",
+            "thread-1",
+            "missing.jsonl",
+            true,
+            &[target],
+            &mut Vec::new(),
+        )
+        .expect_err("legacy directory deletion must be rejected");
         assert!(error.contains("不再删除项目目录"));
         assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "keep");
     }
@@ -1915,8 +2090,15 @@ mod tests {
         // 快照里仍在、磁盘上已消失的文件型残留（同批前项级联清理过）
         assert!(!source.exists());
 
-        let reply = delete_session_in_snapshot("codex", "thread-1", "gone.jsonl", false, &[stale])
-            .expect("stale residual short-circuits to NotFound");
+        let reply = delete_session_in_snapshot(
+            "codex",
+            "thread-1",
+            "gone.jsonl",
+            false,
+            &[stale],
+            &mut Vec::new(),
+        )
+        .expect("stale residual short-circuits to NotFound");
 
         assert!(matches!(reply, DeleteSessionReply::NotFound));
     }

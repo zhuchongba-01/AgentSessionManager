@@ -952,11 +952,72 @@ pub fn order_selected_children(
 pub fn atomic_write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<(), String> {
     let parent = path.parent().ok_or("Invalid target file path")?;
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    atomic_write_file(path, |file| {
+        serde_json::to_writer(&mut *file, value)?;
+        file.write_all(b"\n")
+    })
+}
+
+pub(crate) fn atomic_write_file(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> Result<(), String> {
+    let staged = stage_file(path, write)?;
+    persist_atomic_file(staged, path)
+}
+
+pub(crate) fn atomic_create_file(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> Result<(), String> {
+    stage_file(path, write)?
+        .persist_noclobber(path)
+        .map_err(|error| {
+            if error.error.kind() == io::ErrorKind::AlreadyExists {
+                "导出目标已出现同名文件，请重新选择保存位置".into()
+            } else {
+                error.error.to_string()
+            }
+        })?;
+    #[cfg(not(windows))]
+    sync_parent_directory(path);
+    Ok(())
+}
+
+fn stage_file(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> Result<tempfile::TempPath, String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
-    serde_json::to_writer(&mut temp, value).map_err(|e| e.to_string())?;
-    temp.write_all(b"\n").map_err(|e| e.to_string())?;
+    write(temp.as_file_mut()).map_err(|e| e.to_string())?;
     temp.flush().map_err(|e| e.to_string())?;
     temp.as_file().sync_all().map_err(|e| e.to_string())?;
+    Ok(temp.into_temp_path())
+}
+
+pub(crate) fn deletion_fingerprint(path: &Path) -> Result<(u64, u64), String> {
+    let mut file = File::open(path).map_err(|error| error.to_string())?;
+    let mut hash = 0xcbf29ce484222325u64;
+    let mut length = 0u64;
+    let mut buffer = [0u8; 65536];
+    loop {
+        let count = file.read(&mut buffer).map_err(|error| error.to_string())?;
+        if count == 0 {
+            break;
+        }
+        length += count as u64;
+        for byte in &buffer[..count] {
+            hash = (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3);
+        }
+    }
+    Ok((length, hash))
+}
+
+pub(crate) fn persist_atomic_file(temp: tempfile::TempPath, path: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
         let mut current_temp = temp;
@@ -966,7 +1027,7 @@ pub fn atomic_write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> Resul
                 Ok(_) => break,
                 Err(err) if err.error.kind() == io::ErrorKind::PermissionDenied && attempts < 3 => {
                     attempts += 1;
-                    current_temp = err.file;
+                    current_temp = err.path;
                     std::thread::sleep(std::time::Duration::from_millis(15));
                 }
                 Err(err) => return Err(err.error.to_string()),
@@ -976,11 +1037,20 @@ pub fn atomic_write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> Resul
     #[cfg(not(windows))]
     {
         temp.persist(path).map_err(|e| e.error.to_string())?;
-        if let Ok(dir) = File::open(parent) {
-            let _ = dir.sync_all();
-        }
+        sync_parent_directory(path);
     }
     Ok(())
+}
+
+#[cfg(not(windows))]
+fn sync_parent_directory(path: &Path) {
+    if let Ok(dir) = File::open(
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    ) {
+        let _ = dir.sync_all();
+    }
 }
 
 /// 一行 JSONL 在文件内的字节区间（含行尾 `\n`），供生成 [`crate::session_manager::model::ContentRef::Jsonl`] 使用。

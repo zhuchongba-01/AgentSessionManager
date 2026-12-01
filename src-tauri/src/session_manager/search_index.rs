@@ -52,6 +52,7 @@ const SNIPPET_BEFORE: usize = 30;
 const SNIPPET_AFTER: usize = 90;
 /// 增量同步每处理多少个会话上报一次进度。
 const PROGRESS_EVERY: usize = 25;
+const MAX_PENDING_BATCH_BYTES: usize = 8 * 1024 * 1024;
 /// 变更会话达到该阈值时触发 FTS 段合并优化（首次建库额外执行 `VACUUM`）。
 const COMPACT_AFTER_CHANGES: usize = 50;
 /// 提前到达的取消令牌缓存上限，防止孤立请求 ID 无限增长。
@@ -139,8 +140,7 @@ pub struct SourceBatchItem<'a> {
 }
 
 struct PendingSourceWrite {
-    provider_id: String,
-    source_path: String,
+    key: (String, String),
     revision: String,
     rows: Vec<(usize, String)>,
 }
@@ -1149,8 +1149,14 @@ struct IndexRuntime {
     lifetime: RwLock<()>,
     slot: Mutex<Option<SessionIndex>>,
     status: Mutex<IndexStatus>,
-    running: AtomicBool,
+    sync_state: Mutex<SyncState>,
     clear_generation: AtomicU64,
+}
+
+#[derive(Default)]
+struct SyncState {
+    active_generation: Option<u64>,
+    removed_sources: HashSet<(String, String)>,
 }
 
 struct SyncRunGuard<'a> {
@@ -1165,12 +1171,14 @@ impl<'a> SyncRunGuard<'a> {
         F: FnMut(IndexStatus),
     {
         self.finished = true;
-        if self.runtime.clear_generation.load(Ordering::SeqCst) != self.sync_gen {
-            self.runtime.running.store(false, Ordering::SeqCst);
-            return self.runtime.current_status();
+        {
+            let mut state = lock_mutex(&self.runtime.sync_state);
+            if state.active_generation != Some(self.sync_gen) {
+                return self.runtime.current_status();
+            }
+            *lock_mutex(&self.runtime.status) = final_status;
+            *state = SyncState::default();
         }
-        *lock_mutex(&self.runtime.status) = final_status;
-        self.runtime.running.store(false, Ordering::SeqCst);
         emit_status(final_status);
         final_status
     }
@@ -1181,10 +1189,11 @@ impl Drop for SyncRunGuard<'_> {
         if self.finished {
             return;
         }
-        if self.runtime.clear_generation.load(Ordering::SeqCst) == self.sync_gen {
+        let mut state = lock_mutex(&self.runtime.sync_state);
+        if state.active_generation == Some(self.sync_gen) {
             lock_mutex(&self.runtime.status).running = false;
+            *state = SyncState::default();
         }
-        self.runtime.running.store(false, Ordering::SeqCst);
     }
 }
 
@@ -1194,13 +1203,17 @@ impl IndexRuntime {
             lifetime: RwLock::new(()),
             slot: Mutex::new(None),
             status: Mutex::new(IndexStatus::default()),
-            running: AtomicBool::new(false),
+            sync_state: Mutex::new(SyncState::default()),
             clear_generation: AtomicU64::new(0),
         }
     }
 
     fn current_status(&self) -> IndexStatus {
         *lock_mutex(&self.status)
+    }
+
+    fn generation(&self) -> u64 {
+        self.clear_generation.load(Ordering::SeqCst)
     }
 
     fn update_status_if_current<F>(
@@ -1212,10 +1225,13 @@ impl IndexRuntime {
     where
         F: FnMut(IndexStatus),
     {
-        if self.clear_generation.load(Ordering::SeqCst) != sync_gen {
-            return false;
+        {
+            let state = lock_mutex(&self.sync_state);
+            if state.active_generation != Some(sync_gen) {
+                return false;
+            }
+            *lock_mutex(&self.status) = status;
         }
-        *lock_mutex(&self.status) = status;
         emit_status(status);
         true
     }
@@ -1289,9 +1305,10 @@ impl IndexRuntime {
     }
 
     fn clear(&self, path: &Path) -> Result<(), String> {
-        self.clear_generation.fetch_add(1, Ordering::SeqCst);
-        cancel_all_active_searches();
+        let mut state = lock_mutex(&self.sync_state);
         let _exclusive = write_rwlock(&self.lifetime);
+        self.clear_generation.fetch_add(1, Ordering::SeqCst);
+        *state = SyncState::default();
         let mut guard = lock_mutex(&self.slot);
         *guard = None;
         let remove_res = remove_index_files(path);
@@ -1302,6 +1319,16 @@ impl IndexRuntime {
     fn remove_sources(&self, path: &Path, sources: &[(&str, &str)]) -> Result<(), String> {
         if sources.is_empty() {
             return Ok(());
+        }
+        // The same lock covers filtering and committing a sync batch. Whichever
+        // operation runs first, a removal wins over rows from the active scan.
+        let mut state = lock_mutex(&self.sync_state);
+        if state.active_generation.is_some() {
+            state.removed_sources.extend(
+                sources
+                    .iter()
+                    .map(|&(provider, path)| (provider.to_owned(), path.to_owned())),
+            );
         }
         {
             let _shared = read_rwlock(&self.lifetime);
@@ -1329,7 +1356,7 @@ impl IndexRuntime {
         let mut lifetime = read_rwlock(&self.lifetime);
         let status = self.current_status();
         let effective_limit = limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
-        if split_query_terms(query).is_empty() || effective_limit == 0 {
+        if split_query_terms(query).is_empty() || effective_limit == 0 || !path.exists() {
             return Ok(ContentSearchResult {
                 hits: Vec::new(),
                 status,
@@ -1341,9 +1368,13 @@ impl IndexRuntime {
             Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner().is_none(),
             Err(std::sync::TryLockError::WouldBlock) => false,
         };
-        if needs_init || !path.exists() {
+        if needs_init {
+            let generation = self.clear_generation.load(Ordering::SeqCst);
             drop(lifetime);
-            self.with_index(path, None, |_| Ok(()))?;
+            match self.with_index(path, Some(generation), |_| Ok(())) {
+                Err(err) if err == SYNC_ABORTED_BY_CLEAR => return Err(SEARCH_CANCELLED.into()),
+                result => result?,
+            }
             lifetime = read_rwlock(&self.lifetime);
         }
 
@@ -1388,6 +1419,7 @@ impl IndexRuntime {
     fn sync_with<S, L, F>(
         &self,
         path: &Path,
+        sync_gen: u64,
         scan: S,
         mut load_session: L,
         mut emit_status: F,
@@ -1397,26 +1429,23 @@ impl IndexRuntime {
         L: FnMut(&str, &str, Option<&str>) -> Result<SessionIndexAction, String>,
         F: FnMut(IndexStatus),
     {
-        if self
-            .running
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
         {
-            return Ok(self.current_status());
+            let mut state = lock_mutex(&self.sync_state);
+            if state.active_generation.is_some() || self.generation() != sync_gen {
+                return Ok(self.current_status());
+            }
+            state.active_generation = Some(sync_gen);
+            *lock_mutex(&self.status) = IndexStatus {
+                running: true,
+                processed: 0,
+                total: 0,
+            };
         }
-
-        let sync_gen = self.clear_generation.load(Ordering::SeqCst);
         let run_guard = SyncRunGuard {
             runtime: self,
             sync_gen,
             finished: false,
         };
-        *lock_mutex(&self.status) = IndexStatus {
-            running: true,
-            processed: 0,
-            total: 0,
-        };
-
         let scanned = scan();
         if self.clear_generation.load(Ordering::SeqCst) != sync_gen {
             return Ok(self.current_status());
@@ -1468,74 +1497,75 @@ impl IndexRuntime {
             Ok((stored, removed_count))
         });
 
-        let (mut stored_revisions, removed) = match init_state {
+        let (stored_revisions, removed) = match init_state {
             Ok(pair) => pair,
             Err(err) if err == SYNC_ABORTED_BY_CLEAR => return Ok(self.current_status()),
             Err(err) => return Err(err),
         };
         let initially_empty = stored_revisions.is_empty() && removed == 0;
 
-        let mut changed = 0usize;
         let mut pending_batch: Vec<PendingSourceWrite> = Vec::with_capacity(PROGRESS_EVERY);
+        let mut pending_bytes = 0usize;
+        let mut changed = 0usize;
 
-        let flush_batch = |batch: &mut Vec<PendingSourceWrite>,
-                           stored: &mut HashMap<(String, String), String>,
-                           changed_count: &mut usize|
-         -> Result<(), String> {
-            if batch.is_empty() {
-                return Ok(());
-            }
-            let batch_res = self.with_index(path, Some(sync_gen), |index| {
-                let refs: Vec<SourceBatchItem<'_>> = batch
-                    .iter()
-                    .map(|entry| SourceBatchItem {
-                        provider_id: &entry.provider_id,
-                        source_path: &entry.source_path,
-                        revision: &entry.revision,
-                        rows: &entry.rows,
-                    })
-                    .collect();
-                index.replace_sources_batch(&refs)
-            });
-            match batch_res {
-                Ok(()) => {
-                    *changed_count += batch.len();
-                    for entry in batch.drain(..) {
-                        stored.insert((entry.provider_id, entry.source_path), entry.revision);
-                    }
-                    Ok(())
+        let mut flush_batch =
+            |batch: &mut Vec<PendingSourceWrite>, bytes: &mut usize| -> Result<(), String> {
+                *bytes = 0;
+                if batch.is_empty() {
+                    return Ok(());
                 }
-                Err(err) if err == SYNC_ABORTED_BY_CLEAR => Err(err),
-                Err(_) => {
-                    // 整批提交偶发失败时逐条回退写入，避免单条异常拖累同批其他会话
-                    for entry in batch.drain(..) {
-                        match self.with_index(path, Some(sync_gen), |index| {
-                            index.replace_source(
-                                &entry.provider_id,
-                                &entry.source_path,
-                                &entry.revision,
-                                &entry.rows,
-                            )
-                        }) {
-                            Ok(()) => {
-                                *changed_count += 1;
-                                stored
-                                    .insert((entry.provider_id, entry.source_path), entry.revision);
-                            }
-                            Err(err) if err == SYNC_ABORTED_BY_CLEAR => return Err(err),
-                            Err(err) => {
-                                log::warn!(
-                                    "写入会话正文索引失败 ({}:{}): {err}",
-                                    entry.provider_id,
-                                    entry.source_path
-                                );
+                let state = lock_mutex(&self.sync_state);
+                batch.retain(|entry| !state.removed_sources.contains(&entry.key));
+                if batch.is_empty() {
+                    return Ok(());
+                }
+                let batch_res = self.with_index(path, Some(sync_gen), |index| {
+                    let refs: Vec<SourceBatchItem<'_>> = batch
+                        .iter()
+                        .map(|entry| SourceBatchItem {
+                            provider_id: &entry.key.0,
+                            source_path: &entry.key.1,
+                            revision: &entry.revision,
+                            rows: &entry.rows,
+                        })
+                        .collect();
+                    index.replace_sources_batch(&refs)
+                });
+                match batch_res {
+                    Ok(()) => {
+                        changed += batch.len();
+                        batch.clear();
+                        Ok(())
+                    }
+                    Err(err) if err == SYNC_ABORTED_BY_CLEAR => Err(err),
+                    Err(_) => {
+                        // 整批提交偶发失败时逐条回退写入，避免单条异常拖累同批其他会话
+                        for entry in batch.drain(..) {
+                            match self.with_index(path, Some(sync_gen), |index| {
+                                index.replace_source(
+                                    &entry.key.0,
+                                    &entry.key.1,
+                                    &entry.revision,
+                                    &entry.rows,
+                                )
+                            }) {
+                                Ok(()) => {
+                                    changed += 1;
+                                }
+                                Err(err) if err == SYNC_ABORTED_BY_CLEAR => return Err(err),
+                                Err(err) => {
+                                    log::warn!(
+                                        "写入会话正文索引失败 ({}:{}): {err}",
+                                        entry.key.0,
+                                        entry.key.1
+                                    );
+                                }
                             }
                         }
+                        Ok(())
                     }
-                    Ok(())
                 }
-            }
-        };
+            };
 
         for (provider_id, source_path) in &sources {
             if self.clear_generation.load(Ordering::SeqCst) != sync_gen {
@@ -1549,15 +1579,23 @@ impl IndexRuntime {
                 Ok(SessionIndexAction::Unchanged) => {}
                 Ok(SessionIndexAction::Updated { revision, messages }) => {
                     let rows = message_rows(&messages.messages);
+                    let row_bytes: usize = rows.iter().map(|(_, text)| text.capacity()).sum();
+                    let source_bytes =
+                        row_bytes + rows.capacity() * std::mem::size_of::<(usize, String)>();
+                    if pending_bytes + source_bytes > MAX_PENDING_BATCH_BYTES
+                        && flush_batch(&mut pending_batch, &mut pending_bytes).is_err()
+                    {
+                        return Ok(self.current_status());
+                    }
                     pending_batch.push(PendingSourceWrite {
-                        provider_id: provider_id.clone(),
-                        source_path: source_path.clone(),
+                        key: (provider_id.clone(), source_path.clone()),
                         revision,
                         rows,
                     });
-                    if pending_batch.len() >= PROGRESS_EVERY
-                        && flush_batch(&mut pending_batch, &mut stored_revisions, &mut changed)
-                            .is_err()
+                    pending_bytes += source_bytes;
+                    if (pending_batch.len() >= PROGRESS_EVERY
+                        || pending_bytes >= MAX_PENDING_BATCH_BYTES)
+                        && flush_batch(&mut pending_batch, &mut pending_bytes).is_err()
                     {
                         return Ok(self.current_status());
                     }
@@ -1569,7 +1607,7 @@ impl IndexRuntime {
 
             status.processed += 1;
             if status.processed % PROGRESS_EVERY == 0 && status.processed < total {
-                if flush_batch(&mut pending_batch, &mut stored_revisions, &mut changed).is_err() {
+                if flush_batch(&mut pending_batch, &mut pending_bytes).is_err() {
                     return Ok(self.current_status());
                 }
                 if !self.update_status_if_current(sync_gen, status, &mut emit_status) {
@@ -1578,7 +1616,7 @@ impl IndexRuntime {
             }
         }
 
-        if flush_batch(&mut pending_batch, &mut stored_revisions, &mut changed).is_err() {
+        if flush_batch(&mut pending_batch, &mut pending_bytes).is_err() {
             return Ok(self.current_status());
         }
 
@@ -1619,8 +1657,13 @@ pub fn current_status() -> IndexStatus {
     GLOBAL_RUNTIME.current_status()
 }
 
+/// The caller must keep this generation for the full enabled period, including queued work.
+pub fn index_generation() -> u64 {
+    GLOBAL_RUNTIME.generation()
+}
+
 /// 增量同步全局会话正文索引；若已有同步正在执行，则立即返回当前运行中状态而不重复启动。
-pub fn sync_index<F>(emit_status: F) -> Result<IndexStatus, String>
+pub fn sync_index<F>(generation: u64, emit_status: F) -> Result<IndexStatus, String>
 where
     F: FnMut(IndexStatus),
 {
@@ -1629,6 +1672,7 @@ where
 
     GLOBAL_RUNTIME.sync_with(
         &path,
+        generation,
         super::scan_sessions,
         |provider_id, source_path, stored_revision| {
             if let Some(sources) = super::index_sources(provider_id, source_path) {
@@ -1668,6 +1712,7 @@ pub fn search_content(
 /// 关闭索引连接并彻底删除本地 `session-index.db`、`-wal`、`-shm` 文件，重置状态为默认值。
 pub fn clear_index() -> Result<(), String> {
     let path = index_path()?;
+    cancel_all_active_searches();
     GLOBAL_RUNTIME.clear(&path)
 }
 
@@ -1973,6 +2018,7 @@ mod tests {
         let status_1 = runtime
             .sync_with(
                 &db_path,
+                runtime.generation(),
                 || {
                     vec![
                         meta("claude", "sa", Some(&path_a), false),
@@ -2027,6 +2073,7 @@ mod tests {
         runtime
             .sync_with(
                 &db_path,
+                runtime.generation(),
                 || {
                     vec![
                         meta("claude", "sa", Some(&path_a), false),
@@ -2051,6 +2098,7 @@ mod tests {
         runtime
             .sync_with(
                 &db_path,
+                runtime.generation(),
                 || vec![meta("claude", "sa", Some(&path_a), false)],
                 |_, source_path, stored_rev| {
                     let rev = revision_for_sources(&vec![(PathBuf::from(source_path), None)])?;
@@ -2177,6 +2225,12 @@ mod tests {
         assert!(!temp.path().join(format!("{INDEX_FILE_NAME}-wal")).exists());
         assert!(!temp.path().join(format!("{INDEX_FILE_NAME}-shm")).exists());
         assert_eq!(runtime.current_status(), IndexStatus::default());
+        assert!(runtime
+            .search(&db_path, "searchable", None, None, None)
+            .unwrap()
+            .hits
+            .is_empty());
+        assert!(!db_path.exists());
 
         // 即使磁盘上残留孤立的 -wal / -shm 边车文件，clear 同样会全部清理
         for suffix in ["", "-wal", "-shm"] {
@@ -2190,6 +2244,181 @@ mod tests {
         assert!(!db_path.exists());
         assert!(!temp.path().join(format!("{INDEX_FILE_NAME}-wal")).exists());
         assert!(!temp.path().join(format!("{INDEX_FILE_NAME}-shm")).exists());
+    }
+
+    #[test]
+    fn active_sync_keeps_session_removals_and_commits_other_sources() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join(INDEX_FILE_NAME);
+        let runtime = IndexRuntime::new();
+        let removed = "/removed.jsonl";
+        let retained = "/retained.jsonl";
+        runtime
+            .with_index(&db_path, None, |index| {
+                index.replace_source("claude", removed, "previous", &rows(&["previous fixture"]))
+            })
+            .unwrap();
+
+        runtime
+            .sync_with(
+                &db_path,
+                runtime.generation(),
+                || {
+                    vec![
+                        meta("claude", "removed", Some(removed), false),
+                        meta("claude", "retained", Some(retained), false),
+                    ]
+                },
+                |_, path, _| {
+                    if path == retained {
+                        runtime.remove_sources(&db_path, &[("claude", removed)])?;
+                    }
+                    Ok(SessionIndexAction::Updated {
+                        revision: "updated".into(),
+                        messages: Arc::new(Transcript::new(vec![msg(
+                            "user",
+                            "searchable fixture",
+                        )])),
+                    })
+                },
+                |_| {},
+            )
+            .unwrap();
+
+        let hits = runtime
+            .search(&db_path, "fixture", None, None, None)
+            .unwrap()
+            .hits;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].source_path, retained);
+    }
+
+    #[test]
+    fn queued_sync_cannot_reopen_the_index_after_clear() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join(INDEX_FILE_NAME);
+        let runtime = IndexRuntime::new();
+        let queued_generation = runtime.generation();
+        runtime
+            .with_index(&db_path, None, |index| {
+                index.replace_source("claude", "/existing.jsonl", "fixture", &rows(&["fixture"]))
+            })
+            .unwrap();
+        runtime.clear(&db_path).unwrap();
+        assert_ne!(runtime.generation(), queued_generation);
+
+        let status = runtime
+            .sync_with(
+                &db_path,
+                queued_generation,
+                || panic!("a stale request must not scan"),
+                |_, _, _| panic!("a stale request must not load a transcript"),
+                |_| panic!("a stale request must not announce progress"),
+            )
+            .unwrap();
+        assert_eq!(status, IndexStatus::default());
+        assert!(!db_path.exists());
+
+        let status = runtime
+            .sync_with(
+                &db_path,
+                runtime.generation(),
+                Vec::new,
+                |_, _, _| panic!("an empty scan must not load transcripts"),
+                |_| {},
+            )
+            .unwrap();
+        assert_eq!(status, IndexStatus::default());
+        assert!(db_path.exists());
+    }
+
+    #[test]
+    fn sync_can_restart_after_clear_while_the_old_scan_is_finishing() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join(INDEX_FILE_NAME);
+        let runtime = IndexRuntime::new();
+        let load_fixture = |text| SessionIndexAction::Updated {
+            revision: "fixture".into(),
+            messages: Arc::new(Transcript::new(vec![msg("user", text)])),
+        };
+        let mut restarted = false;
+        let result = runtime
+            .sync_with(
+                &db_path,
+                runtime.generation(),
+                || vec![meta("claude", "old", Some("/old.jsonl"), false)],
+                |_, _, _| {
+                    runtime.clear(&db_path)?;
+                    let fresh_status = runtime.sync_with(
+                        &db_path,
+                        runtime.generation(),
+                        || vec![meta("claude", "fresh", Some("/fresh.jsonl"), false)],
+                        |_, _, _| {
+                            restarted = true;
+                            Ok(load_fixture("fresh sample"))
+                        },
+                        |_| {},
+                    )?;
+                    assert_eq!(fresh_status.processed, 1);
+                    Ok(load_fixture("old sample"))
+                },
+                |_| {},
+            )
+            .unwrap();
+        assert!(restarted);
+        assert!(!result.running);
+        let hits = runtime
+            .search(&db_path, "sample", None, None, None)
+            .unwrap()
+            .hits;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].source_path, "/fresh.jsonl");
+    }
+
+    #[test]
+    fn sync_flushes_before_accumulating_multiple_large_transcripts() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join(INDEX_FILE_NAME);
+        let runtime = IndexRuntime::new();
+        let first = "/first.jsonl";
+        let second = "/second.jsonl";
+        let path_keys = [first, second, "/probe.jsonl"];
+        // Each transcript fits alone but two exceed the batch byte budget.
+        let row_count = MAX_PENDING_BATCH_BYTES / MAX_ROW_CHARS / 2 + 1;
+        let message = msg("user", &"x".repeat(MAX_ROW_CHARS));
+        let large_transcript = Arc::new(Transcript::new(vec![message; row_count]));
+        let status = runtime
+            .sync_with(
+                &db_path,
+                runtime.generation(),
+                || {
+                    path_keys
+                        .iter()
+                        .map(|path| meta("claude", path, Some(path), false))
+                        .collect()
+                },
+                |_, path, _| {
+                    if path == path_keys[2] {
+                        let indexed =
+                            runtime.with_index(&db_path, None, |index| index.all_revisions())?;
+                        assert!(indexed.contains_key(&("claude".into(), first.into())));
+                        assert!(!indexed.contains_key(&("claude".into(), second.into())));
+                        return Ok(SessionIndexAction::Unchanged);
+                    }
+                    Ok(SessionIndexAction::Updated {
+                        revision: "fixture".into(),
+                        messages: Arc::clone(&large_transcript),
+                    })
+                },
+                |_| {},
+            )
+            .unwrap();
+        assert_eq!(status.processed, 3);
+        let indexed = runtime
+            .with_index(&db_path, None, |index| index.all_revisions())
+            .unwrap();
+        assert_eq!(indexed.len(), 2);
+        assert!(indexed.contains_key(&("claude".into(), second.into())));
     }
 
     #[test]
@@ -2285,6 +2514,7 @@ mod tests {
             rt_bg
                 .sync_with(
                     &db_bg,
+                    rt_bg.generation(),
                     || {
                         entered_tx.send(()).unwrap();
                         release_rx.recv().unwrap();
@@ -2306,6 +2536,7 @@ mod tests {
         let concurrent_status = runtime
             .sync_with(
                 &db_path,
+                runtime.generation(),
                 || panic!("duplicate scan must not run"),
                 |_, _, _| panic!("duplicate load must not run"),
                 |_| {},
@@ -2351,6 +2582,7 @@ mod tests {
         let status = runtime
             .sync_with(
                 &db_path,
+                runtime.generation(),
                 || scanned,
                 |_provider, source_path, _| {
                     Ok(SessionIndexAction::Updated {

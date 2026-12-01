@@ -3,6 +3,7 @@ import { Check, ChevronDown, ChevronUp, Copy } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { useCopiedFeedback } from "@/hooks/useCopiedFeedback";
+import { useReaderContext } from "./context";
 import { copyText } from "@/lib/clipboard";
 import { toast } from "@/lib/toast";
 import { cn } from "@/lib/utils";
@@ -336,7 +337,7 @@ export interface SessionCodeBlockProps {
   /** 搜索词：命中部分用 `<mark>` 高亮 */
   searchQuery?: string;
   /** 自定义复制行为；不传时写入剪贴板并弹 toast */
-  onCopy?: (code: string) => void;
+  onCopy?: (code: string) => boolean | Promise<boolean>;
   className?: string;
 }
 
@@ -355,7 +356,8 @@ export const SessionCodeBlock = memo(function SessionCodeBlock({
   className,
 }: SessionCodeBlockProps) {
   const { t } = useTranslation();
-  const { copied, triggerCopied } = useCopiedFeedback();
+  const { sessionScope } = useReaderContext();
+  const { copied, confirmCopy } = useCopiedFeedback(sessionScope);
   const [expanded, setExpanded] = useState(false);
   const label = language?.trim() || "text";
   const trimmedQuery = searchQuery?.trim() ?? "";
@@ -371,21 +373,21 @@ export const SessionCodeBlock = memo(function SessionCodeBlock({
   );
 
   const handleCopy = useCallback(async () => {
-    if (onCopy) {
-      onCopy(code);
-      triggerCopied();
-      return;
-    }
-    const ok = await copyText(code);
-    if (ok) {
-      triggerCopied();
-      toast.success(
-        t("sessionManager.codeCopied", { defaultValue: "已复制代码" }),
-      );
-    } else {
-      toast.error(t("sessionManager.copyFailed", { defaultValue: "复制失败" }));
-    }
-  }, [code, onCopy, t, triggerCopied]);
+    await confirmCopy(async () => {
+      if (onCopy) return onCopy(code);
+      const ok = await copyText(code);
+      if (ok) {
+        toast.success(
+          t("sessionManager.codeCopied", { defaultValue: "已复制代码" }),
+        );
+      } else {
+        toast.error(
+          t("sessionManager.copyFailed", { defaultValue: "复制失败" }),
+        );
+      }
+      return ok;
+    });
+  }, [code, onCopy, t, confirmCopy]);
 
   const body = useMemo<ReactNode>(() => {
     if (trimmedQuery) return highlightText(visibleCode, trimmedQuery);

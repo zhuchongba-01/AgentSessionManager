@@ -1812,6 +1812,7 @@ mod tests {
             session_id: id.into(),
             source_path: format!("sqlite:/fixture/{db}:{id}"),
             include_project: false,
+            resume_only: false,
         })
         .collect::<Vec<_>>();
         let scope = source_scope(&requests[0].source_path).unwrap();
@@ -1844,12 +1845,14 @@ mod tests {
                 session_id: "ses_parent".into(),
                 source_path: "sqlite:/fixture/main.db:ses_parent".into(),
                 include_project: false,
+                resume_only: false,
             },
             DeleteSessionRequest {
                 provider_id: PROVIDER_ID.into(),
                 session_id: "ses_child".into(),
                 source_path: "sqlite:/fixture/main.db:ses_child".into(),
                 include_project: false,
+                resume_only: false,
             },
         ];
         assert_eq!(

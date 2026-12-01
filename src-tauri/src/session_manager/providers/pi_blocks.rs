@@ -213,6 +213,7 @@ impl PiTranscript {
                     .map(str::to_string),
                 url: None,
                 full: None,
+                full_snapshot: None,
             }),
             _ => {
                 if let Some(err) = msg

@@ -1,4 +1,6 @@
 import { sessionsApi } from "@/lib/api/sessions";
+import { BLOCK_PAGE_CHARS } from "@/lib/query/sessions";
+import type { BlockTextSnapshot, ContentRef, SessionMessage } from "@/types";
 import { formatMessageTime } from "../utils";
 import type { AgentReaderStyle } from "./agentStyles";
 import { describeEvent } from "./SessionEventRow";
@@ -12,6 +14,7 @@ import {
   type Translate,
 } from "./toolSummary";
 import {
+  buildTurns,
   isChangeStep,
   type ReaderFilter,
   type SessionTurn,
@@ -35,6 +38,132 @@ export interface MarkdownExportOptions {
   formatCost?: (usd: number) => string;
   includeThinking?: boolean;
   filter?: ReaderFilter;
+}
+
+interface MarkdownSource {
+  providerId: string;
+  sourcePath?: string;
+  loadMessage: (message: SessionMessage) => Promise<string>;
+  signal: AbortSignal;
+}
+
+async function readMarkdownBlock(
+  { providerId, sourcePath, signal }: MarkdownSource,
+  ref: ContentRef,
+  snapshot?: BlockTextSnapshot,
+): Promise<string> {
+  if (!sourcePath) throw new Error("缺少全文所在的会话路径");
+  const parts: string[] = [];
+  let total: number | undefined;
+  let expectedIdentity = snapshot?.identity;
+  let offset = 0;
+  while (true) {
+    signal.throwIfAborted();
+    const page = await sessionsApi.getBlockContent(
+      providerId,
+      sourcePath,
+      ref,
+      {
+        offset,
+        limit: BLOCK_PAGE_CHARS,
+        snapshot,
+      },
+    );
+    signal.throwIfAborted();
+    total ??= page.totalLen;
+    expectedIdentity ??= page.contentIdentity;
+    // The native command counts Unicode scalar values, including astral characters.
+    let next = offset;
+    for (const _ of page.text) next += 1;
+    if (
+      !Number.isSafeInteger(total) ||
+      page.totalLen !== total ||
+      next > total ||
+      (page.truncated
+        ? next === offset || next >= total || page.nextOffset !== next
+        : next !== total)
+    ) {
+      throw new Error("正文分块不完整，请重新打开会话后重试");
+    }
+    if (expectedIdentity && page.contentIdentity !== expectedIdentity) {
+      throw new Error("会话已更新，请重新读取");
+    }
+    parts.push(page.text);
+    if (!page.truncated) return parts.join("");
+    offset = next;
+  }
+}
+
+export async function prepareMarkdownTurns(
+  messages: SessionMessage[],
+  turns: SessionTurn[],
+  options: MarkdownExportOptions,
+  source: MarkdownSource,
+): Promise<SessionTurn[]> {
+  const filter = options.filter ?? "all";
+  const hydrated = messages.slice();
+  let changed = false;
+  for (const [index, message] of messages.entries()) {
+    // A whitespace-only preview can acquire a question or final reply after
+    // hydration. Resolve candidate messages before applying the turn filter.
+    if (
+      message.injected ||
+      (filter === "conversation" &&
+        message.role !== "user" &&
+        message.role !== "assistant") ||
+      (filter === "changes" &&
+        message.role !== "user" &&
+        !(message.role === "tool" && message.truncated))
+    )
+      continue;
+    source.signal.throwIfAborted();
+    if (message.truncated) {
+      if (
+        message.index === undefined ||
+        !source.sourcePath ||
+        !message.contentIdentity
+      )
+        throw new Error("缺少被截断消息的正文位置");
+      const content = await source.loadMessage(message);
+      source.signal.throwIfAborted();
+      hydrated[index] = { ...message, content, truncated: false };
+      changed = true;
+    }
+
+    let blocks: SessionMessage["blocks"];
+    for (const [blockIndex, block] of (message.blocks ?? []).entries()) {
+      if (block.type === "thinking") {
+        if (!options.includeThinking || filter !== "all" || !block.full) {
+          continue;
+        }
+        const text = await readMarkdownBlock(source, block.full);
+        blocks ??= message.blocks!.slice();
+        blocks[blockIndex] = { ...block, text };
+        continue;
+      }
+      if (
+        block.type !== "text" &&
+        !(block.type === "event" && filter === "all")
+      )
+        continue;
+      if (!block.full && !block.fullSnapshot) continue;
+      if (!block.full || !block.fullSnapshot?.identity) {
+        throw new Error("正文缺少可校验的全文引用，请重新读取会话");
+      }
+      const text = await readMarkdownBlock(
+        source,
+        block.full,
+        block.fullSnapshot,
+      );
+      blocks ??= message.blocks!.slice();
+      blocks[blockIndex] = { ...block, text };
+    }
+    if (blocks) {
+      hydrated[index] = { ...hydrated[index], blocks };
+      changed = true;
+    }
+  }
+  return changed ? buildTurns(hydrated, { style: options.style }) : turns;
 }
 
 const metaText = (meta: StepMeta, { t }: MarkdownExportOptions) => {

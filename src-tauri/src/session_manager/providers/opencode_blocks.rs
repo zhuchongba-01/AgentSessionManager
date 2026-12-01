@@ -16,8 +16,8 @@ use crate::session_manager::model::{
 
 use super::blocks::{
     count_diff_lines, estimate_base64_size, input_preview, large_text_block, parse_arguments,
-    single_file_diff, str_field, summary_event_block, thinking_block, title_path, title_shell,
-    tool_call_block, tool_result_block, ToolSource,
+    single_file_diff, str_field, summary_event_block, summary_event_block_with_prefix,
+    thinking_block, title_path, title_shell, tool_call_block, tool_result_block, ToolSource,
 };
 use super::utils::parse_timestamp_to_ms;
 
@@ -698,15 +698,20 @@ fn push_subtask_block(blocks: &mut Vec<SessionBlock>, locator: &PartLocator, par
         (None, "/description")
     };
 
-    let label = match (agent, desc) {
-        (Some(a), Some(d)) => format!("@{a}: {d}"),
-        (None, Some(d)) => d.to_string(),
-        (Some(a), None) => format!("@{a}"),
-        (None, None) => "subtask".to_string(),
+    let block = match desc {
+        Some(description) => summary_event_block_with_prefix(
+            EventKind::SubAgent,
+            description,
+            agent.map(|name| format!("@{name}: ")),
+            || locator.content_ref(ptr),
+        ),
+        None => SessionBlock::event(
+            EventKind::SubAgent,
+            Some(agent.map_or_else(|| "subtask".to_string(), |name| format!("@{name}"))),
+            None,
+        ),
     };
-    blocks.push(summary_event_block(EventKind::SubAgent, &label, || {
-        locator.content_ref(ptr)
-    }));
+    blocks.push(block);
 }
 
 fn push_compaction_block(blocks: &mut Vec<SessionBlock>, locator: &PartLocator, part: &Value) {
@@ -933,23 +938,23 @@ fn message_error_event(info: &Value, msg_locator: &PartLocator) -> Option<Sessio
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        (msg.to_string(), "/error/data/message")
+        (msg.to_string(), Some("/error/data/message"))
     } else if let Some(msg) = error
         .get("message")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        (msg.to_string(), "/error/message")
+        (msg.to_string(), Some("/error/message"))
     } else {
-        (format_error_value(error).unwrap_or_default(), "/error")
+        (format_error_value(error).unwrap_or_default(), None)
     };
 
     if text.is_empty() {
         Some(SessionBlock::event(EventKind::Error, None, None))
     } else {
         Some(summary_event_block(EventKind::Error, &text, || {
-            msg_locator.content_ref(ptr)
+            ptr.and_then(|ptr| msg_locator.content_ref(ptr))
         }))
     }
 }
@@ -1280,6 +1285,48 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn long_subtask_snapshot_preserves_agent_name_and_rejects_rewritten_description() {
+        let description = format!("{} old tail", "details ".repeat(56));
+        let mut blocks = Vec::new();
+        push_subtask_block(
+            &mut blocks,
+            &PartLocator::File {
+                rel_path: "part/msg/subtask.json".into(),
+            },
+            &serde_json::json!({
+                "agent": "planner",
+                "description": format!("  {description}  "),
+            }),
+        );
+        let [SessionBlock::Event {
+            kind: EventKind::SubAgent,
+            text: Some(preview),
+            full: Some(ContentRef::File { pointer, .. }),
+            full_snapshot: Some(snapshot),
+            ..
+        }] = blocks.as_slice()
+        else {
+            panic!("expected a snapshot-backed subtask")
+        };
+        assert_eq!(pointer, "/description");
+        assert!(preview.starts_with("@planner: "));
+        let raw = format!("  {description}  ");
+        let page =
+            crate::session_manager::content::paginate_snapshot(&raw, snapshot, None, None).unwrap();
+        assert_eq!(page.text, format!("@planner: {description}"));
+        assert_eq!(
+            page.content_identity.as_deref(),
+            Some(snapshot.identity.as_str())
+        );
+        let updated = raw.replacen("old tail", "new tail", 1);
+        assert_eq!(updated.len(), raw.len());
+        assert!(
+            crate::session_manager::content::paginate_snapshot(&updated, snapshot, None, None)
+                .is_err()
+        );
     }
 
     #[test]

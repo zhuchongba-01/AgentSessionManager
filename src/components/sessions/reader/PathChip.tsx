@@ -119,8 +119,8 @@ export const PathChip = memo(function PathChip({
   className,
 }: PathChipProps) {
   const { t } = useTranslation();
-  const { copied, triggerCopied } = useCopiedFeedback();
   const ctx = useReaderContext();
+  const { copied, confirmCopy } = useCopiedFeedback(ctx.sessionScope);
   const effectiveProjectDir = projectDir ?? ctx.projectDir;
   const effectiveSearchQuery = searchQuery ?? ctx.searchQuery;
   const effectiveReveal = onReveal ?? ctx.onRevealPath;
@@ -129,19 +129,23 @@ export const PathChip = memo(function PathChip({
   const display = shortenPath(localPath, effectiveProjectDir);
 
   const handleCopy = useCallback(async () => {
-    const ok = await copyText(localPath);
-    if (ok) {
-      triggerCopied();
-      toast.success(
-        t("sessionManager.pathCopied", {
-          defaultValue: "已复制路径 {{path}}",
-          path: localPath,
-        }),
-      );
-    } else {
-      toast.error(t("sessionManager.copyFailed", { defaultValue: "复制失败" }));
-    }
-  }, [localPath, t, triggerCopied]);
+    await confirmCopy(async () => {
+      const ok = await copyText(localPath);
+      if (ok) {
+        toast.success(
+          t("sessionManager.pathCopied", {
+            defaultValue: "已复制路径 {{path}}",
+            path: localPath,
+          }),
+        );
+      } else {
+        toast.error(
+          t("sessionManager.copyFailed", { defaultValue: "复制失败" }),
+        );
+      }
+      return ok;
+    });
+  }, [localPath, t, confirmCopy]);
 
   const handleReveal = useCallback(async () => {
     if (effectiveReveal) {

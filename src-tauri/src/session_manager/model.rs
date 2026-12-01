@@ -106,6 +106,8 @@ pub enum SessionBlock {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         full: Option<ContentRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        full_snapshot: Option<BlockTextSnapshot>,
     },
     Thinking {
         text: String,
@@ -165,6 +167,8 @@ pub enum SessionBlock {
         url: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         full: Option<ContentRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        full_snapshot: Option<BlockTextSnapshot>,
     },
     Step {
         phase: StepPhase,
@@ -182,6 +186,7 @@ impl SessionBlock {
         Self::Text {
             text: text.into(),
             full: None,
+            full_snapshot: None,
         }
     }
 
@@ -191,8 +196,19 @@ impl SessionBlock {
             text,
             url,
             full: None,
+            full_snapshot: None,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockTextSnapshot {
+    pub identity: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trim: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

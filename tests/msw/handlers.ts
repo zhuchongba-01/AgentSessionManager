@@ -11,7 +11,7 @@ import {
   recordOpenedExternalUrl,
   recordRevealedPath,
 } from "./state";
-import type { ContentRef, ImageRef } from "@/types";
+import type { BlockTextSnapshot, ContentRef, ImageRef } from "@/types";
 
 const TAURI_ENDPOINT = "http://tauri.local";
 const GITHUB_RELEASE_ENDPOINT =
@@ -117,20 +117,27 @@ export const handlers = [
         contentRef,
         offset = 0,
         limit = 512 * 1024,
+        snapshot,
       } = await readJson<{
         providerId: string;
         sourcePath: string;
         contentRef: ContentRef;
         offset?: number;
         limit?: number;
+        snapshot?: BlockTextSnapshot;
       }>(request);
-      const fullText = getBlockContentFixture(
-        providerId,
-        sourcePath,
-        contentRef,
-      );
-      if (fullText === undefined) {
+      const raw = getBlockContentFixture(providerId, sourcePath, contentRef);
+      if (raw === undefined) {
         return new HttpResponse("未找到块内容", { status: 404 });
+      }
+      const fullText = snapshot
+        ? `${snapshot.prefix ?? ""}${snapshot.trim ? raw.trim() : raw}`
+        : raw;
+      const contentIdentity = snapshot
+        ? contentIdentityHex({ role: "", content: fullText })
+        : undefined;
+      if (snapshot && snapshot.identity !== contentIdentity) {
+        return new HttpResponse("会话已更新，请重新读取", { status: 400 });
       }
       const chars = Array.from(fullText);
       const start = Math.min(Math.max(0, offset), chars.length);
@@ -141,6 +148,7 @@ export const handlers = [
         totalLen: chars.length,
         truncated,
         ...(truncated ? { nextOffset: end } : {}),
+        ...(contentIdentity ? { contentIdentity } : {}),
       });
     },
   ),
@@ -198,6 +206,7 @@ export const handlers = [
     success({ status: "available" }),
   ),
   http.post(`${TAURI_ENDPOINT}/set_window_theme`, () => success(null)),
+  http.post(`${TAURI_ENDPOINT}/get_session_index_generation`, () => success(0)),
   http.post(`${TAURI_ENDPOINT}/sync_session_index`, () => {
     const total = listSessions().length;
     return success({ running: false, processed: total, total });

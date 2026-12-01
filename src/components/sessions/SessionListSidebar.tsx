@@ -45,7 +45,7 @@ import { extractErrorMessage } from "@/utils/errorUtils";
 import { AgentIcon } from "./AgentIcon";
 import { EMPTY_HIGHLIGHT_TERMS } from "./highlightText";
 import { SessionItem } from "./SessionItem";
-import { SessionRows } from "./SessionRows";
+import { SessionRows, type SessionLocateRequest } from "./SessionRows";
 import {
   PROVIDER_FILTER_ORDER,
   type GroupSelectionState,
@@ -94,6 +94,7 @@ interface SessionListSidebarProps {
   isSearching: boolean;
   contentSearchEnabled?: boolean;
   onContentSearchEnabledChange?: (enabled: boolean) => void;
+  isClearingContentIndex?: boolean;
   contentHits?: Map<string, SessionContentHit>;
   contentIndexStatus?: SessionIndexStatus | null;
   isContentSearching?: boolean;
@@ -125,6 +126,7 @@ interface SessionListSidebarProps {
     checked: boolean,
   ) => void;
   onLocateSelectedSession?: () => void;
+  locateRequest?: SessionLocateRequest | null;
   updatedAtLabel: string;
   providerCount: number;
 }
@@ -157,6 +159,7 @@ export function SessionListSidebar({
   isSearching,
   contentSearchEnabled = false,
   onContentSearchEnabledChange,
+  isClearingContentIndex = false,
   contentHits = EMPTY_CONTENT_HITS,
   contentIndexStatus = null,
   isContentSearching = false,
@@ -179,6 +182,7 @@ export function SessionListSidebar({
   onToggleSessionChecked,
   onToggleSessionGroupChecked,
   onLocateSelectedSession,
+  locateRequest,
   updatedAtLabel,
   providerCount,
 }: SessionListSidebarProps) {
@@ -592,6 +596,7 @@ export function SessionListSidebar({
                   contentSearchEnabled && "is-active",
                 )}
                 aria-pressed={contentSearchEnabled}
+                disabled={isClearingContentIndex}
                 aria-label={t("sessionManager.searchContentToggleLabel", {
                   defaultValue: "搜索消息正文",
                 })}
@@ -631,16 +636,29 @@ export function SessionListSidebar({
           </span>
         </div>
       )}
-      {contentSearchEnabled && contentSearchError && (
-        <div className="asm-index-error">
-          <span className="truncate">{contentSearchError}</span>
+      {isClearingContentIndex && (
+        <div className="asm-index-progress" role="status">
+          {t("sessionManager.clearingContentIndex", {
+            defaultValue: "正在清理正文索引…",
+          })}
+        </div>
+      )}
+      {contentSearchError && (
+        <div className="asm-index-error" role="alert">
+          <span className="min-w-0 break-words">{contentSearchError}</span>
           {onRetryContentSearch && (
             <button
               type="button"
               className="asm-index-retry"
               onClick={onRetryContentSearch}
             >
-              {t("sessionManager.retryScan", { defaultValue: "重试" })}
+              {contentSearchEnabled
+                ? t("sessionManager.retryContentSearch", {
+                    defaultValue: "重试搜索",
+                  })
+                : t("sessionManager.retryContentCleanup", {
+                    defaultValue: "重试清理",
+                  })}
             </button>
           )}
         </div>
@@ -944,6 +962,7 @@ export function SessionListSidebar({
                               sessions={directoryGroup.sessions}
                               selectedKey={selectedKey}
                               resetKey={paginationResetKey}
+                              locateRequest={locateRequest}
                               renderItem={renderSessionItem}
                             />
                           </CollapsibleContent>
@@ -994,6 +1013,7 @@ export function SessionListSidebar({
                       sessions={timeGroup.sessions}
                       selectedKey={selectedKey}
                       resetKey={paginationResetKey}
+                      locateRequest={locateRequest}
                       renderItem={renderSessionItem}
                     />
                   </div>
@@ -1012,6 +1032,7 @@ export function SessionListSidebar({
               sessions={filteredSessions}
               selectedKey={selectedKey}
               resetKey={paginationResetKey}
+              locateRequest={locateRequest}
               renderItem={renderSessionItem}
             />
           </div>

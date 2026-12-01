@@ -186,39 +186,58 @@ pub(crate) fn is_session_file(path: &Path) -> bool {
 /// Gemini CLI's `loadConversationRecord`:
 /// - records with `sessionId` carry metadata (and optional initial `messages`)
 /// - records with string `id` upsert a message in-place preserving original position
+/// - `$patch` updates existing messages and can remove or reorder them
 /// - `{"$set": {...}}` merges metadata and resets `messages` if `$set.messages` is present
 /// - `{"$rewindTo": id}` truncates that message and all subsequent messages
-pub(crate) fn parse_session_document(data: &str) -> Option<Value> {
-    if let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(data) {
+pub(crate) fn parse_session_document(path: &Path, data: &str) -> Result<Value, String> {
+    if path.extension().is_none_or(|ext| ext != "jsonl") {
+        let mut map = serde_json::from_str::<serde_json::Map<String, Value>>(data)
+            .map_err(|e| format!("无效的 Gemini 会话 JSON：{e}"))?;
         map.entry("messages")
             .or_insert_with(|| Value::Array(Vec::new()));
-        return Some(Value::Object(map));
+        return Ok(Value::Object(map));
     }
 
     let mut metadata = serde_json::Map::new();
     let mut log = MessageLog::default();
     let mut seen_record = false;
 
-    for line in data.lines() {
+    for (index, line) in data.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(Value::Object(mut record)) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
+        let invalid = |reason| format!("Gemini 会话 JSONL 第 {} 行无效：{reason}", index + 1);
+        let mut record = serde_json::from_str::<serde_json::Map<String, Value>>(trimmed)
+            .map_err(|e| invalid(e.to_string()))?;
         seen_record = true;
-        if let Some(id) = record.get("$rewindTo").and_then(Value::as_str) {
+        if let Some(rewind) = record.get("$rewindTo") {
+            let id = rewind
+                .as_str()
+                .ok_or_else(|| invalid("$rewindTo 必须是消息 ID".into()))?;
             log.rewind_to(id);
-        } else if record.get("id").is_some_and(Value::is_string) {
-            log.upsert(Value::Object(record));
-        } else if let Some(Value::Object(mut set)) = record.remove("$set") {
-            if let Some(Value::Array(list)) = set.remove("messages") {
+        } else if let Some(patch) = record.remove("$patch") {
+            log.apply_patch(patch).map_err(invalid)?;
+        } else if let Some(set) = record.remove("$set") {
+            let Value::Object(mut set) = set else {
+                return Err(invalid("$set 必须是对象".into()));
+            };
+            if let Some(messages) = set.remove("messages") {
+                let Value::Array(list) = messages else {
+                    return Err(invalid("$set.messages 必须是数组".into()));
+                };
                 log.reset(list);
             }
             metadata.extend(set);
-        } else if record.get("sessionId").is_some_and(Value::is_string) {
-            if let Some(Value::Array(list)) = record.remove("messages") {
+        } else if record.get("id").is_some_and(Value::is_string) {
+            log.upsert(Value::Object(record));
+        } else if record.get("sessionId").is_some_and(Value::is_string)
+            || record.contains_key("messages")
+        {
+            if let Some(messages) = record.remove("messages") {
+                let Value::Array(list) = messages else {
+                    return Err(invalid("messages 必须是数组".into()));
+                };
                 for msg in list {
                     log.upsert(msg);
                 }
@@ -228,10 +247,10 @@ pub(crate) fn parse_session_document(data: &str) -> Option<Value> {
     }
 
     if !seen_record {
-        return None;
+        return Err("Gemini 会话 JSONL 没有记录".into());
     }
     metadata.insert("messages".to_string(), Value::Array(log.messages));
-    Some(Value::Object(metadata))
+    Ok(Value::Object(metadata))
 }
 
 #[derive(Default)]
@@ -243,6 +262,7 @@ struct MessageLog {
 impl MessageLog {
     fn upsert(&mut self, msg: Value) {
         let Some(id) = msg.get("id").and_then(Value::as_str).map(str::to_string) else {
+            self.messages.push(msg);
             return;
         };
         match self.index.get(&id) {
@@ -267,6 +287,110 @@ impl MessageLog {
             self.upsert(msg);
         }
     }
+
+    fn apply_patch(&mut self, patch: Value) -> Result<(), String> {
+        let Value::Object(mut patch) = patch else {
+            return Err("$patch 必须是对象".into());
+        };
+        let updates = take_patch_array(&mut patch, "updates")?;
+        let remove = take_patch_ids(&mut patch, "removeIds")?;
+        let order = take_patch_ids(&mut patch, "orderIds")?;
+        self.patch_message(patch)?;
+        for update in updates {
+            let Value::Object(update) = update else {
+                return Err("$patch.updates 必须包含消息更新对象".into());
+            };
+            self.patch_message(update)?;
+        }
+        if !remove.is_empty() || !order.is_empty() {
+            let remove: std::collections::HashSet<_> = remove.into_iter().collect();
+            let mut positions = HashMap::new();
+            for (position, id) in order.iter().enumerate() {
+                positions.entry(id.as_str()).or_insert(position);
+            }
+            let mut reordered = vec![None; order.len()];
+            let mut messages = Vec::new();
+            for message in self.messages.drain(..) {
+                let id = message.get("id").and_then(Value::as_str);
+                if id.is_some_and(|id| remove.contains(id)) {
+                    continue;
+                }
+                if let Some(&position) = id.and_then(|id| positions.get(id)) {
+                    reordered[position] = Some(message);
+                } else {
+                    messages.push(message);
+                }
+            }
+            messages.extend(reordered.into_iter().flatten());
+            self.reset(messages);
+        }
+        Ok(())
+    }
+
+    fn patch_message(&mut self, mut patch: serde_json::Map<String, Value>) -> Result<(), String> {
+        let Some(id) = patch.remove("id") else {
+            return Ok(());
+        };
+        let id = id.as_str().ok_or("$patch 消息 ID 必须是字符串")?;
+        let calls = take_patch_array(&mut patch, "toolCalls")?;
+        let Some(message) = self
+            .index
+            .get(id)
+            .and_then(|&index| self.messages[index].as_object_mut())
+        else {
+            return Ok(());
+        };
+        if let Some(content) = patch.remove("content") {
+            message.insert("content".to_owned(), content);
+        }
+        if message.get("type").and_then(Value::as_str) != Some("gemini") {
+            return Ok(());
+        }
+        let Some(tool_calls) = message.get_mut("toolCalls").and_then(Value::as_array_mut) else {
+            return Ok(());
+        };
+        for call in calls {
+            let Value::Object(mut call) = call else {
+                return Err("$patch.toolCalls 必须包含工具调用更新对象".into());
+            };
+            let id = call
+                .remove("id")
+                .ok_or("$patch.toolCalls 缺少工具调用 ID")?;
+            if let Some(result) = call.remove("result") {
+                if let Some(existing) = tool_calls.iter_mut().find_map(|existing| {
+                    let existing = existing.as_object_mut()?;
+                    (existing.get("id") == Some(&id)).then_some(existing)
+                }) {
+                    existing.insert("result".into(), result);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn take_patch_array(
+    patch: &mut serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Vec<Value>, String> {
+    match patch.remove(key) {
+        None => Ok(Vec::new()),
+        Some(Value::Array(items)) => Ok(items),
+        Some(_) => Err(format!("$patch.{key} 必须是数组")),
+    }
+}
+
+fn take_patch_ids(
+    patch: &mut serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Vec<String>, String> {
+    take_patch_array(patch, key)?
+        .into_iter()
+        .map(|item| match item {
+            Value::String(id) => Ok(id),
+            _ => Err(format!("$patch.{key} 必须包含消息 ID")),
+        })
+        .collect()
 }
 
 fn is_ignored_user_text(text: &str) -> bool {
@@ -289,10 +413,6 @@ fn content_text(content: Option<&Value>) -> String {
             .join("\n"),
         _ => String::new(),
     }
-}
-
-pub(crate) fn parse_session_document_for_content(raw: &str) -> Option<Value> {
-    parse_session_document(raw)
 }
 
 pub(crate) fn format_thoughts_for_content(thoughts: &Value) -> Option<String> {
@@ -670,8 +790,7 @@ fn read_session_document(path: &Path) -> Result<Value, String> {
     ensure_readable_size(path)?;
     let data = fs::read_to_string(path)
         .map_err(|e| format!("Failed to read Gemini session {}: {e}", path.display()))?;
-    parse_session_document(&data)
-        .ok_or_else(|| format!("Failed to parse Gemini session JSON: {}", path.display()))
+    parse_session_document(path, &data).map_err(|error| format!("{}：{error}", path.display()))
 }
 
 pub fn load_messages(path: &Path) -> Result<Vec<SessionMessage>, String> {
@@ -723,8 +842,10 @@ pub fn load_messages(path: &Path) -> Result<Vec<SessionMessage>, String> {
                 } else {
                     EventKind::Info
                 };
-                let block =
-                    summary_event_block(event_kind, &text, || file_ref(format!("{base}/content")));
+                let block = summary_event_block(event_kind, &text, || {
+                    msg.get("content").filter(|content| content.is_string())?;
+                    file_ref(format!("{base}/content"))
+                });
                 let mut message = SessionMessage::from_blocks("system", ts, vec![block]);
                 message.injected = kind == "info";
                 message
@@ -752,9 +873,11 @@ fn parse_session_result(path: &Path) -> Result<Option<SessionMeta>, String> {
         scan_warning(msg.clone());
         msg
     })?;
-    let Some(value) = parse_session_document(&data) else {
-        return Ok(None);
-    };
+    let value = parse_session_document(path, &data).map_err(|error| {
+        let message = format!("{}：{error}", path.display());
+        scan_warning(message.clone());
+        message
+    })?;
 
     let Some(session_id) = value
         .get("sessionId")
@@ -851,11 +974,11 @@ fn parse_session_result(path: &Path) -> Result<Option<SessionMeta>, String> {
     }))
 }
 
-fn validate_gemini_session_path(
+fn validate_gemini_source(
     root: &Path,
     path: &Path,
     session_id: &str,
-) -> Result<(PathBuf, PathBuf, Option<PathBuf>, bool), String> {
+) -> Result<(PathBuf, PathBuf, bool), String> {
     if !is_safe_session_id(session_id) {
         return Err(format!("Invalid Gemini session ID: {session_id}"));
     }
@@ -953,7 +1076,21 @@ fn validate_gemini_session_path(
         }
     }
 
-    let sibling_ext = if ext == "jsonl" { "json" } else { "jsonl" };
+    Ok((canonical_root, resolved_path, file_exists))
+}
+
+fn validate_gemini_session_path(
+    root: &Path,
+    path: &Path,
+    session_id: &str,
+) -> Result<(PathBuf, PathBuf, Option<PathBuf>, bool), String> {
+    let (canonical_root, resolved_path, file_exists) =
+        validate_gemini_source(root, path, session_id)?;
+    let sibling_ext = if resolved_path.extension().is_some_and(|ext| ext == "jsonl") {
+        "json"
+    } else {
+        "jsonl"
+    };
     let sibling_candidate = resolved_path.with_extension(sibling_ext);
     let checked_sibling = match fs::symlink_metadata(&sibling_candidate) {
         Ok(meta) => {
@@ -994,6 +1131,70 @@ fn validate_gemini_session_path(
     };
 
     Ok((canonical_root, resolved_path, checked_sibling, file_exists))
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct DeletionFile {
+    pub path: PathBuf,
+    fingerprint: (u64, u64),
+    modified: std::time::SystemTime,
+    created: Option<std::time::SystemTime>,
+}
+
+pub(crate) fn prepare_deletion_files(
+    root: &Path,
+    path: &Path,
+    session_id: &str,
+) -> Result<Vec<DeletionFile>, String> {
+    let (_, primary, sibling, primary_exists) =
+        validate_gemini_session_path(root, path, session_id)?;
+    sibling
+        .into_iter()
+        .chain(primary_exists.then_some(primary))
+        .map(|path| {
+            let metadata = fs::metadata(&path).map_err(|error| error.to_string())?;
+            Ok(DeletionFile {
+                fingerprint: super::utils::deletion_fingerprint(&path)?,
+                modified: metadata.modified().map_err(|error| error.to_string())?,
+                created: metadata.created().ok(),
+                path,
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn validate_deletion_file(
+    root: &Path,
+    unit: &DeletionFile,
+    session_id: &str,
+) -> Result<bool, String> {
+    let (_, path, exists) = validate_gemini_source(root, &unit.path, session_id)?;
+    if path != unit.path {
+        return Err("Gemini 清理记录中的文件位置已变化".into());
+    }
+    if exists {
+        let metadata = fs::metadata(&path).map_err(|error| error.to_string())?;
+        if metadata.modified().ok() != Some(unit.modified)
+            || metadata.created().ok() != unit.created
+            || super::utils::deletion_fingerprint(&path)? != unit.fingerprint
+        {
+            return Err(format!("Gemini 清理记录中的文件已变化：{}", path.display()));
+        }
+    }
+    Ok(exists)
+}
+
+pub(crate) fn delete_planned_file(
+    root: &Path,
+    unit: &DeletionFile,
+    session_id: &str,
+) -> Result<bool, String> {
+    if !validate_deletion_file(root, unit, session_id)? {
+        return Ok(false);
+    }
+    fs::remove_file(&unit.path)
+        .map_err(|error| format!("无法删除 Gemini 会话文件 {}：{error}", unit.path.display()))?;
+    Ok(true)
 }
 
 #[allow(dead_code)]
@@ -1058,6 +1259,68 @@ mod tests {
     fn write_jsonl(path: &Path, lines: &[Value]) {
         let data: String = lines.iter().map(|l| format!("{l}\n")).collect();
         fs::write(path, data).expect("write jsonl");
+    }
+
+    #[test]
+    fn jsonl_patch_replays_content_tool_results_removal_and_order() {
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("session-a.jsonl");
+        write_jsonl(
+            &path,
+            &[
+                json!({"sessionId":"session-1","projectHash":"project"}),
+                json!({"id":"u","type":"user","content":"question"}),
+                json!({"id":"a","type":"gemini","content":"draft","toolCalls":[{"id":"t","result":"old"}]}),
+                json!({"id":"removed","type":"gemini","content":"discarded choice"}),
+                json!({"id":"b","type":"gemini","content":"second reply"}),
+                json!({"$patch":{"id":"a","content":[{"text":"intermediate"}],
+                "toolCalls":[{"id":"t","result":null}],
+                "updates":[{"id":"a","content":[{"text":"final answer"}],
+                  "toolCalls":[{"id":"t","result":"new"}]}],
+                "removeIds":["removed"],"orderIds":["b","a","b","missing"]}}),
+            ],
+        );
+        let document = read_session_document(&path).unwrap();
+        let messages = document["messages"].as_array().unwrap();
+        assert_eq!(
+            messages
+                .iter()
+                .map(|msg| msg["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["u", "b", "a"]
+        );
+        assert_eq!(messages[2]["content"][0]["text"], "final answer");
+        assert_eq!(messages[2]["toolCalls"][0]["result"], "new");
+        assert!(load_messages(&path).unwrap()[2].blocks.iter().any(|block| {
+            matches!(block, SessionBlock::Text { text, .. } if text == "final answer")
+        }));
+    }
+
+    #[test]
+    fn reports_damaged_jsonl_instead_of_loading_an_incomplete_session() {
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("session-a.jsonl");
+        let header = r#"{"$set":{"sessionId":"session-1","messages":[{"id":"u1","type":"user","content":"first question"}]}}"#;
+        fs::write(&path, header).unwrap();
+        assert_eq!(
+            parse_session_result(&path).unwrap().unwrap().session_id,
+            "session-1"
+        );
+        assert_eq!(load_messages(&path).unwrap().len(), 1);
+        let answer = r#"{"id":"a1","type":"gemini","content":"complete answer"}"#;
+        for damaged in [
+            format!("{header}\n{{broken\n{answer}"),
+            format!("{header}\n{answer}\n{{\"id\":"),
+            format!("{header}\n{{\"$set\":{{\"messages\":true}}}}\n{answer}"),
+        ] {
+            fs::write(&path, damaged).unwrap();
+            assert!(parse_session_result(&path)
+                .unwrap_err()
+                .contains("JSONL 第 "));
+            assert!(load_messages(&path).unwrap_err().contains("JSONL 第 "));
+        }
+        fs::write(&path, format!("{header}\n\n{answer}")).unwrap();
+        assert_eq!(load_messages(&path).unwrap().len(), 2);
     }
 
     #[cfg(unix)]
@@ -1189,7 +1452,7 @@ mod tests {
         );
 
         let raw = fs::read_to_string(&path).unwrap();
-        let doc = parse_session_document_for_content(&raw).unwrap();
+        let doc = parse_session_document(&path, &raw).unwrap();
         let formatted_thoughts =
             format_thoughts_for_content(doc.pointer("/messages/2/thoughts").unwrap()).unwrap();
         assert!(formatted_thoughts.contains("**Inspecting main**"));

@@ -754,6 +754,24 @@ describe("session utils", () => {
       ).toEqual([]);
     });
 
+    it("expands a Grok archived parent only if it has no active copy", () => {
+      const [active, child] = grokCopies;
+      const archive = {
+        ...active,
+        sourcePath: "/fixture/archived_sessions/parent/summary.json",
+        archived: true,
+        residual: true,
+      };
+      const bothCopies = [archive, child, active];
+      expect(collectSessionDescendants(bothCopies, [archive])).toEqual([]);
+      expect(collectSessionDescendants(bothCopies, [archive, active])).toEqual([
+        child,
+      ]);
+      expect(collectSessionDescendants([archive, child], [archive])).toEqual([
+        child,
+      ]);
+    });
+
     it("names the parent from the scan and falls back to the raw id", () => {
       const titles = buildSessionTitleIndex(lineage);
 

@@ -110,6 +110,13 @@ export interface TextBlock {
   type: "text";
   text: string;
   full?: ContentRef;
+  fullSnapshot?: BlockTextSnapshot;
+}
+
+export interface BlockTextSnapshot {
+  identity: string;
+  trim?: boolean;
+  prefix?: string;
 }
 
 export interface ThinkingBlock {
@@ -162,6 +169,7 @@ export interface EventBlock {
   text?: string;
   url?: string;
   full?: ContentRef;
+  fullSnapshot?: BlockTextSnapshot;
 }
 
 export interface StepBlock {

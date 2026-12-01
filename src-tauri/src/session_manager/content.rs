@@ -14,7 +14,8 @@ use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
 use serde_json::Value;
 
-use super::model::{ContentRef, ImageRef, ImageSource};
+use super::model::{BlockTextSnapshot, ContentRef, ImageRef, ImageSource};
+use super::wire::content_identity_hex;
 use super::{canonicalize_existing_path, provider_roots, validated_file_source};
 
 pub const MAX_TEXT_BYTES: u64 = 32 * 1024 * 1024;
@@ -105,6 +106,8 @@ pub struct BlockContent {
     pub truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_offset: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_identity: Option<String>,
 }
 
 pub fn paginate(full: &str, offset: Option<u32>, limit: Option<u32>) -> BlockContent {
@@ -119,7 +122,29 @@ pub fn paginate(full: &str, offset: Option<u32>, limit: Option<u32>) -> BlockCon
         total_len: total.min(u32::MAX as usize) as u32,
         truncated,
         next_offset: truncated.then(|| end.min(u32::MAX as usize) as u32),
+        content_identity: None,
     }
+}
+
+pub fn paginate_snapshot(
+    raw: &str,
+    snapshot: &BlockTextSnapshot,
+    offset: Option<u32>,
+    limit: Option<u32>,
+) -> Result<BlockContent, String> {
+    let raw = if snapshot.trim { raw.trim() } else { raw };
+    let projected = snapshot
+        .prefix
+        .as_ref()
+        .map(|prefix| format!("{prefix}{raw}"));
+    let full = projected.as_deref().unwrap_or(raw);
+    let identity = content_identity_hex("", None, full);
+    if identity != snapshot.identity {
+        return Err(STALE.to_string());
+    }
+    let mut page = paginate(full, offset, limit);
+    page.content_identity = Some(identity);
+    Ok(page)
 }
 
 pub fn resolve_content_ref(
@@ -155,16 +180,24 @@ pub fn resolve_content_ref(
             extract_text(&value, pointer)
         }
         ContentRef::File { rel_path, pointer } => {
-            let SourceLocation::Path { root, .. } = &source.location else {
+            let SourceLocation::Path { path, root } = &source.location else {
                 return Err(OUTSIDE.to_string());
             };
             let file = safe_join(root, rel_path)?;
-            let bytes = read_limited(&file, MAX_TEXT_BYTES, TOO_LARGE_TEXT)?;
+            // A Gemini pointer addresses one field inside the whole session document.
+            let bytes = if source.provider_id == "gemini" && &file == path {
+                read_limited(
+                    &file,
+                    super::providers::utils::MAX_MESSAGES_FILE_BYTES,
+                    "Gemini 会话文件超过 128 MB 加载上限",
+                )?
+            } else {
+                read_limited(&file, MAX_TEXT_BYTES, TOO_LARGE_TEXT)?
+            };
             let value: Value = if source.provider_id == "gemini" {
-                std::str::from_utf8(&bytes)
-                    .ok()
-                    .and_then(super::providers::gemini::parse_session_document_for_content)
-                    .ok_or_else(|| STALE.to_string())?
+                let raw = std::str::from_utf8(&bytes).map_err(|_| STALE.to_string())?;
+                super::providers::gemini::parse_session_document(&file, raw)
+                    .map_err(|_| STALE.to_string())?
             } else {
                 serde_json::from_slice(&bytes).map_err(|_| STALE.to_string())?
             };
@@ -702,6 +735,85 @@ mod tests {
             let decoded = decode_base64(&encoded).unwrap();
             assert_eq!(decoded, sample);
         }
+    }
+
+    #[test]
+    fn large_gemini_json_snapshot_exports_the_complete_warning() {
+        assert_large_gemini_export("json", false);
+    }
+
+    #[test]
+    fn large_single_record_gemini_jsonl_exports_the_complete_warning() {
+        assert_large_gemini_export("jsonl", false);
+    }
+
+    #[test]
+    fn large_gemini_jsonl_patch_exports_latest_text_and_rejects_a_new_version() {
+        assert_large_gemini_export("jsonl", true);
+    }
+
+    fn assert_large_gemini_export(extension: &str, patched: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let file = root.join("project/chats/session").with_extension(extension);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let warning = "正文".repeat(270_000) + "末尾";
+        let initial = if patched { "short draft" } else { &warning };
+        let session = serde_json::json!({
+            "sessionId": "large",
+            "messages": [{"id": "warning-1", "type": "warning", "content": initial}]
+        });
+        let document = if extension == "jsonl" {
+            serde_json::json!({"$set": session})
+        } else {
+            session
+        };
+        let mut bytes = serde_json::to_vec(&document).unwrap();
+        if patched {
+            bytes.push(b'\n');
+            serde_json::to_writer(
+                &mut bytes,
+                &serde_json::json!({
+                    "$patch": {"updates": [{"id": "warning-1", "content": warning}]}
+                }),
+            )
+            .unwrap();
+        }
+        bytes.resize(MAX_TEXT_BYTES as usize + 1, b' ');
+        std::fs::write(&file, &bytes).unwrap();
+        let messages = crate::session_manager::providers::gemini::load_messages(&file).unwrap();
+        let super::super::model::SessionBlock::Event {
+            full: Some(reference),
+            full_snapshot: Some(snapshot),
+            ..
+        } = &messages[0].blocks[0]
+        else {
+            panic!("expected a lazy warning")
+        };
+        let source = ValidatedSource {
+            provider_id: "gemini".into(),
+            raw: file.to_string_lossy().into_owned(),
+            location: SourceLocation::Path {
+                path: file.clone(),
+                root,
+            },
+        };
+        let read = |offset| {
+            let body = resolve_content_ref(&source, reference)?;
+            paginate_snapshot(&body, snapshot, offset, None)
+        };
+        let first = read(None).unwrap();
+        assert!(first.truncated);
+        let last = read(first.next_offset).unwrap();
+        assert!(!last.truncated);
+        assert_eq!(first.text + &last.text, warning);
+        let tail = bytes
+            .windows("末尾".len())
+            .position(|part| part == "末尾".as_bytes())
+            .unwrap();
+        bytes[tail..tail + "末尾".len()].copy_from_slice("改写".as_bytes());
+        std::fs::write(file, bytes).unwrap();
+        assert_eq!(read(first.next_offset).unwrap_err(), STALE);
     }
 
     #[test]

@@ -3,6 +3,7 @@ import { Check, ChevronRight, Copy } from "lucide-react";
 
 import { HoverTip } from "@/components/ui/hover-tip";
 import { useCopiedFeedback } from "@/hooks/useCopiedFeedback";
+import { useReaderContext } from "./context";
 import { cn } from "@/lib/utils";
 import { useReaderT } from "./i18n";
 import { formatDuration, type TurnSummary } from "./toolSummary";
@@ -18,7 +19,7 @@ export interface SessionTimelineProps {
   /** 这一轮没有最终回复（且没中断） */
   noFinal: boolean;
   onToggle: (turnKey: string, expanded: boolean) => void;
-  onCopyTurn: (turnKey: string) => void;
+  onCopyTurn: (turnKey: string) => boolean | Promise<boolean>;
 }
 
 /**
@@ -37,7 +38,8 @@ export const SessionTimeline = memo(function SessionTimeline({
   onCopyTurn,
 }: SessionTimelineProps) {
   const rt = useReaderT();
-  const { copied, triggerCopied } = useCopiedFeedback();
+  const { sessionScope } = useReaderContext();
+  const { copied, confirmCopy } = useCopiedFeedback(sessionScope);
   const parts: { key: string; text: string; danger?: boolean }[] = [];
   if (summary.commandCount > 0) {
     parts.push({
@@ -113,10 +115,7 @@ export const SessionTimeline = memo(function SessionTimeline({
         <button
           type="button"
           aria-label={rt("copyTurn")}
-          onClick={() => {
-            triggerCopied();
-            onCopyTurn(turnKey);
-          }}
+          onClick={() => void confirmCopy(() => onCopyTurn(turnKey))}
           className={cn(
             "inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-control text-fg-3 opacity-0 transition-[opacity,color] hover:bg-subtle hover:text-fg-1 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring group-hover/timeline:opacity-100",
             copied && "opacity-100 text-success-text",

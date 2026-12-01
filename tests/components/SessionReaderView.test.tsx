@@ -371,9 +371,11 @@ describe("SessionDetailPane & reader components suite", () => {
     expect(screen.queryByText("思考内容不可见")).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "复制 Markdown" }));
-    expect(onCopy).toHaveBeenCalledWith(
-      expect.stringContaining("加密思考块已安全处理。"),
-      "已复制会话 Markdown",
+    await waitFor(() =>
+      expect(onCopy).toHaveBeenCalledWith(
+        expect.stringContaining("加密思考块已安全处理。"),
+        "已复制会话 Markdown",
+      ),
     );
 
     fireEvent.click(screen.getByRole("button", { name: "导出 .md" }));
@@ -608,9 +610,11 @@ describe("SessionDetailPane & reader components suite", () => {
       screen.queryByRole("button", { name: /Ran.*pnpm test/ }),
     ).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "复制 Markdown" }));
-    expect(onCopy).toHaveBeenLastCalledWith(
-      expect.stringContaining("src/auth.ts"),
-      "已复制会话 Markdown",
+    await waitFor(() =>
+      expect(onCopy).toHaveBeenLastCalledWith(
+        expect.stringContaining("src/auth.ts"),
+        "已复制会话 Markdown",
+      ),
     );
     expect(onCopy.mock.lastCall?.[0]).not.toContain("pnpm test");
 

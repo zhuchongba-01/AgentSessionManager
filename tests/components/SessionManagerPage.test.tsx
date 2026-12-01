@@ -1,4 +1,8 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  onlineManager,
+  QueryClient,
+  QueryClientProvider,
+} from "@tanstack/react-query";
 import {
   act,
   fireEvent,
@@ -8,9 +12,11 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useLayoutEffect } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { http, HttpResponse } from "msw";
 import { SessionManagerPage } from "@/components/sessions/SessionManagerPage";
+import { useSessionContentSearch } from "@/components/sessions/useSessionContentSearch";
 import { ThemeProvider } from "@/components/theme-provider";
 import {
   APP_VERSION,
@@ -973,6 +979,159 @@ describe("SessionManagerPage", () => {
     spy.mockRestore();
   });
 
+  it.each([false, true])("deletes only the archived Grok copy with cleanupPending=%s", async (cleanupPending) => {
+    const archived = {
+      providerId: "grokbuild",
+      sessionId: "parent",
+      title: "Pending archive",
+      sourcePath: "/mock/archived_sessions/parent/summary.json",
+      archived: true,
+      residual: true,
+      cleanupPending,
+      lastActiveAt: 50,
+    };
+    setSessionFixtures(
+      [
+        archived,
+        {
+          providerId: "grokbuild",
+          sessionId: "parent",
+          title: "Active parent",
+          sourcePath: "/mock/sessions/parent/summary.json",
+          lastActiveAt: 40,
+        },
+        {
+          providerId: "grokbuild",
+          sessionId: "child",
+          title: "Active child",
+          sourcePath: "/mock/sessions/child/summary.json",
+          parentSessionId: "parent",
+          lastActiveAt: 30,
+        },
+      ],
+      {},
+    );
+    const single = vi
+      .spyOn(sessionsApi, "delete")
+      .mockResolvedValue({ status: "deleted" });
+    const batch = vi.spyOn(sessionsApi, "deleteMany").mockResolvedValue([]);
+    renderPage("grokbuild");
+    await screen.findByRole("heading", { name: "Pending archive" });
+    const action = cleanupPending ? "继续清理" : "仅删除此会话";
+    fireEvent.click(await screen.findByRole("button", { name: action }));
+    const dialog = within(screen.getByRole("dialog"));
+    expect(dialog.queryByRole("checkbox")).not.toBeInTheDocument();
+    expect(dialog.queryByText("Active child")).not.toBeInTheDocument();
+    fireEvent.click(dialog.getByRole("button", { name: cleanupPending ? "继续清理" : "删除会话" }));
+    await waitFor(() =>
+      expect(single).toHaveBeenCalledWith(
+        expect.objectContaining({
+          sessionId: "parent",
+          sourcePath: archived.sourcePath,
+          ...(cleanupPending && { resumeOnly: true }),
+        }),
+      ),
+    );
+    expect(batch).not.toHaveBeenCalled();
+    single.mockRestore();
+    batch.mockRestore();
+  });
+
+  it("keeps a lost-response retry scoped to the pending parent after the scan discovers a child", async () => {
+    const archive: SessionMeta = {
+      providerId: "grokbuild",
+      sessionId: "retry-parent",
+      title: "Archived parent",
+      sourcePath: "/mock/archived_sessions/retry-parent/summary.json",
+      archived: true,
+      residual: true,
+      lastActiveAt: 42,
+    };
+    const child: SessionMeta = {
+      providerId: "grokbuild",
+      sessionId: "new-child",
+      title: "New child",
+      sourcePath: "/mock/sessions/new-child/summary.json",
+      parentSessionId: archive.sessionId,
+      lastActiveAt: 40,
+    };
+    setSessionFixtures([archive], {});
+    const single = vi
+      .spyOn(sessionsApi, "delete")
+      .mockImplementationOnce(async () => {
+        setSessionFixtures([{ ...archive, cleanupPending: true }, child], {});
+        throw new Error("reply lost after journal write");
+      })
+      .mockResolvedValueOnce({ status: "deleted" });
+    const batch = vi.spyOn(sessionsApi, "deleteMany").mockResolvedValue([]);
+    try {
+      const { client } = renderPage("grokbuild");
+      await screen.findByRole("heading", { name: "Archived parent" });
+      fireEvent.click(screen.getByRole("button", { name: "仅删除此会话" }));
+      const dialog = within(screen.getByRole("dialog"));
+      fireEvent.click(dialog.getByRole("button", { name: "删除会话" }));
+      await waitFor(() =>
+        expect(client.getQueryData(["sessions"])).toEqual(
+          expect.arrayContaining([expect.objectContaining({ sessionId: child.sessionId })]),
+        ),
+      );
+      expect(await dialog.findByRole("heading", { name: "继续清理" })).toBeVisible();
+      expect(dialog.queryByRole("checkbox")).not.toBeInTheDocument();
+      expect(dialog.queryByText("New child")).not.toBeInTheDocument();
+
+      // A later scan losing the journal marker must not downgrade the open retry to a new deletion.
+      act(() => client.setQueryData(["sessions"], [archive, child]));
+      fireEvent.click(dialog.getByRole("button", { name: "继续清理" }));
+      await waitFor(() =>
+        expect(single).toHaveBeenNthCalledWith(2, expect.objectContaining({
+          sessionId: archive.sessionId,
+          sourcePath: archive.sourcePath,
+          resumeOnly: true,
+        })),
+      );
+      expect(batch).not.toHaveBeenCalled();
+    } finally {
+      single.mockRestore();
+      batch.mockRestore();
+    }
+  });
+
+  it("resumes only the outstanding journal after a mixed batch result", async () => {
+    const batch = vi
+      .spyOn(sessionsApi, "deleteMany")
+      .mockImplementation(async (items) =>
+        items.map((item, index) => ({
+          ...item,
+          success: index === 0,
+          cleanupPending: index === 1,
+        })),
+      );
+    const single = vi
+      .spyOn(sessionsApi, "delete")
+      .mockResolvedValue({ status: "deleted" });
+    renderPage();
+    await screen.findByRole("heading", { name: "Alpha Session" });
+    fireEvent.click(screen.getByRole("button", { name: "多选删除" }));
+    const choices = screen.getAllByRole("checkbox", { name: "选择会话" });
+    fireEvent.click(choices[0]);
+    fireEvent.click(choices[1]);
+    openBatchDeleteDialog(2);
+    const dialog = within(screen.getByRole("dialog"));
+    fireEvent.click(dialog.getByRole("button", { name: "删除所选会话" }));
+    fireEvent.click(await dialog.findByRole("button", { name: "继续清理" }));
+    await waitFor(() =>
+      expect(single).toHaveBeenCalledWith(
+        expect.objectContaining({
+          ...batch.mock.calls[0][0][1],
+          resumeOnly: true,
+        }),
+      ),
+    );
+    expect(batch).toHaveBeenCalledOnce();
+    single.mockRestore();
+    batch.mockRestore();
+  });
+
   it("keeps a pending deletion visible and offers a retry", async () => {
     const target: SessionMeta = {
       providerId: "codex",
@@ -990,7 +1149,7 @@ describe("SessionManagerPage", () => {
     fireEvent.click(await screen.findByRole("button", { name: "继续清理" }));
     fireEvent.click(
       within(screen.getByRole("dialog")).getByRole("button", {
-        name: /删除会话/,
+        name: "继续清理",
       }),
     );
     await waitFor(() =>
@@ -2177,5 +2336,430 @@ describe("SessionManagerPage", () => {
     expect(deleteManySpy.mock.calls[0][0]).toHaveLength(2);
 
     deleteManySpy.mockRestore();
+  });
+
+  it("reports failed index cleanup and retries while content search stays off", async () => {
+    const storageKey = "agent-session-manager.contentSearchEnabled";
+    window.localStorage.setItem(storageKey, "true");
+    let rejectCleanup!: (error: Error) => void;
+    const clear = vi
+      .spyOn(sessionsApi, "clearContentIndex")
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((_resolve, reject) => {
+            rejectCleanup = reject;
+          }),
+      )
+      .mockResolvedValueOnce(undefined);
+
+    try {
+      renderPage();
+      const toggle = await screen.findByRole("button", {
+        name: "搜索消息正文",
+      });
+      expect(toggle).toHaveAttribute("aria-pressed", "true");
+      fireEvent.click(toggle);
+      await waitFor(() => expect(toggle).toBeDisabled());
+      expect(toggle).toHaveAttribute("aria-pressed", "false");
+      expect(screen.getByText("正在清理正文索引…")).toBeInTheDocument();
+      expect(window.localStorage.getItem(storageKey)).toBe("cleanup-pending");
+
+      await act(async () => rejectCleanup(new Error("索引文件被占用")));
+      const error = await screen.findByRole("alert");
+      expect(error).toHaveTextContent("清理正文索引失败：索引文件被占用");
+      fireEvent.click(within(error).getByRole("button", { name: "重试清理" }));
+      await waitFor(() =>
+        expect(window.localStorage.getItem(storageKey)).toBe("false"),
+      );
+      expect(clear).toHaveBeenCalledTimes(2);
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(toggle).toHaveAttribute("aria-pressed", "false");
+    } finally {
+      clear.mockRestore();
+    }
+  });
+
+  it("resumes unfinished index cleanup when the page is opened again", async () => {
+    const storageKey = "agent-session-manager.contentSearchEnabled";
+    window.localStorage.setItem(storageKey, "cleanup-pending");
+    const clear = vi
+      .spyOn(sessionsApi, "clearContentIndex")
+      .mockResolvedValue(undefined);
+    try {
+      renderPage();
+      await waitFor(() =>
+        expect(window.localStorage.getItem(storageKey)).toBe("false"),
+      );
+      expect(clear).toHaveBeenCalledOnce();
+      expect(
+        screen.getByRole("button", { name: "搜索消息正文" }),
+      ).toHaveAttribute("aria-pressed", "false");
+    } finally {
+      clear.mockRestore();
+    }
+  });
+
+  it("clears the local index without waiting for an internet connection", async () => {
+    const storageKey = "agent-session-manager.contentSearchEnabled";
+    window.localStorage.setItem(storageKey, "true");
+    const wasOnline = onlineManager.isOnline();
+    onlineManager.setOnline(false);
+    const clear = vi
+      .spyOn(sessionsApi, "clearContentIndex")
+      .mockResolvedValue(undefined);
+    const page = renderPage();
+    try {
+      const toggle = screen.getByRole("button", { name: "搜索消息正文" });
+      fireEvent.click(toggle);
+      await waitFor(() =>
+        expect(window.localStorage.getItem(storageKey)).toBe("false"),
+      );
+      expect(clear).toHaveBeenCalledOnce();
+      expect(toggle).toHaveAttribute("aria-pressed", "false");
+      expect(onlineManager.isOnline()).toBe(false);
+    } finally {
+      page.unmount();
+      onlineManager.setOnline(wasOnline);
+      clear.mockRestore();
+    }
+  });
+
+  it("drops a delayed index generation after turning off search and obtains a new one when re-enabled", async () => {
+    const storageKey = "agent-session-manager.contentSearchEnabled";
+    window.localStorage.setItem(storageKey, "true");
+    let finishGeneration!: (generation: number) => void;
+    const generation = vi
+      .spyOn(sessionsApi, "getContentIndexGeneration")
+      .mockImplementationOnce(
+        () =>
+          new Promise<number>((resolve) => {
+            finishGeneration = resolve;
+          }),
+      )
+      .mockResolvedValueOnce(2);
+    const sync = vi
+      .spyOn(sessionsApi, "syncContentIndex")
+      .mockResolvedValue({ running: false, processed: 1, total: 1 });
+    const clear = vi
+      .spyOn(sessionsApi, "clearContentIndex")
+      .mockResolvedValue(undefined);
+    try {
+      renderPage();
+      await waitFor(() => expect(generation).toHaveBeenCalledOnce());
+      const toggle = screen.getByRole("button", { name: "搜索消息正文" });
+      fireEvent.click(toggle);
+      await waitFor(() =>
+        expect(window.localStorage.getItem(storageKey)).toBe("false"),
+      );
+      expect(clear).toHaveBeenCalledOnce();
+      await act(async () => finishGeneration(1));
+      expect(sync).not.toHaveBeenCalled();
+
+      fireEvent.click(toggle);
+      await waitFor(() => expect(sync).toHaveBeenCalledWith(2));
+      expect(generation).toHaveBeenCalledTimes(2);
+      expect(sync).toHaveBeenCalledOnce();
+    } finally {
+      clear.mockRestore();
+      sync.mockRestore();
+      generation.mockRestore();
+    }
+  });
+
+  it("does not obtain an index generation from a scan effect queued before closing search", async () => {
+    const storageKey = "agent-session-manager.contentSearchEnabled";
+    window.localStorage.setItem(storageKey, "true");
+    const getGeneration = vi
+      .spyOn(sessionsApi, "getContentIndexGeneration")
+      .mockResolvedValue(1);
+    const sync = vi.spyOn(sessionsApi, "syncContentIndex");
+    const clear = vi
+      .spyOn(sessionsApi, "clearContentIndex")
+      .mockResolvedValue(undefined);
+    const client = new QueryClient();
+
+    function CloseBeforeScanEffect() {
+      const { enabled, setEnabled } = useSessionContentSearch({
+        query: "",
+        providerFilter: "all",
+        listIsSuccess: true,
+        listUpdatedAt: 1,
+      });
+      useLayoutEffect(() => {
+        if (enabled) setEnabled(false);
+      }, [enabled, setEnabled]);
+      return null;
+    }
+
+    try {
+      render(
+        <QueryClientProvider client={client}>
+          <CloseBeforeScanEffect />
+        </QueryClientProvider>,
+      );
+      await waitFor(() =>
+        expect(window.localStorage.getItem(storageKey)).toBe("false"),
+      );
+      expect(clear).toHaveBeenCalledOnce();
+      expect(getGeneration).not.toHaveBeenCalled();
+      expect(sync).not.toHaveBeenCalled();
+    } finally {
+      clear.mockRestore();
+      sync.mockRestore();
+      getGeneration.mockRestore();
+    }
+  });
+
+  it.each(["flat", "time", "grouped"])(
+    "locates the selected session on another page in %s view",
+    async (mode) => {
+      window.localStorage.setItem("agent-session-manager.listViewMode", mode);
+      setSessionFixtures(
+        Array.from({ length: 101 }, (_, index) => ({
+          providerId: "codex",
+          sessionId: `locate-${index}`,
+          sourcePath: `/mock/locate/session-${index}.jsonl`,
+          projectDir: "/mock/locate",
+          title: `Locate fixture ${index}`,
+          lastActiveAt: 100_000 - index,
+        })),
+        {},
+      );
+      const { container } = renderPage();
+      await screen.findByRole("heading", { name: "Locate fixture 0" });
+      const pagination = await screen.findByRole("navigation", {
+        name: "会话分页",
+      });
+      fireEvent.click(
+        within(pagination).getByRole("button", { name: "下一页" }),
+      );
+      expect(pagination).toHaveTextContent("2 / 2");
+      expect(
+        container.querySelector(".asm-list .asm-session-item.is-selected"),
+      ).toBeNull();
+
+      fireEvent.click(
+        screen.getByRole("button", { name: "定位到当前选中的会话" }),
+      );
+      await waitFor(() => expect(pagination).toHaveTextContent("1 / 2"));
+      expect(
+        container.querySelector(".asm-list .asm-session-item.is-selected"),
+      ).toHaveTextContent("Locate fixture 0");
+      await waitFor(() =>
+        expect(Element.prototype.scrollIntoView).toHaveBeenCalledWith({
+          block: "center",
+          behavior: "smooth",
+        }),
+      );
+
+      fireEvent.click(
+        within(pagination).getByRole("button", { name: "下一页" }),
+      );
+      expect(pagination).toHaveTextContent("2 / 2");
+    },
+  );
+
+  it("shows reply copy success only after a confirmed write and clears it on failure", async () => {
+    const previousClipboard = Object.getOwnPropertyDescriptor(
+      window.navigator,
+      "clipboard",
+    );
+    const previousExec = Object.getOwnPropertyDescriptor(
+      document,
+      "execCommand",
+    );
+    let completeWrite!: () => void;
+    const writeText = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            completeWrite = resolve;
+          }),
+      )
+      .mockRejectedValueOnce(new Error("clipboard denied"));
+    Object.defineProperty(window.navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    Object.defineProperty(document, "execCommand", {
+      configurable: true,
+      value: vi.fn().mockReturnValue(false),
+    });
+    const sourcePath = "/mock/clipboard.jsonl";
+    setSessionFixtures(
+      [
+        {
+          providerId: "codex",
+          sessionId: "clipboard",
+          sourcePath,
+          title: "Clipboard fixture",
+        },
+      ],
+      {
+        [`codex:${sourcePath}`]: [
+          { role: "user", content: "Test question" },
+          { role: "assistant", content: "Test answer" },
+        ],
+      },
+    );
+    try {
+      renderPage();
+      const button = await screen.findByRole("button", {
+        name: "复制这条回复",
+      });
+      fireEvent.click(button);
+      expect(writeText).toHaveBeenCalledWith("Test answer");
+      expect(button).not.toHaveClass("text-success-text");
+
+      await act(async () => completeWrite());
+      expect(button).toHaveClass("text-success-text");
+
+      fireEvent.click(button);
+      await waitFor(() =>
+        expect(toastErrorMock).toHaveBeenCalledWith("复制失败"),
+      );
+      expect(button).not.toHaveClass("text-success-text");
+      expect(toastSuccessMock).toHaveBeenCalledTimes(1);
+    } finally {
+      if (previousClipboard)
+        Object.defineProperty(window.navigator, "clipboard", previousClipboard);
+      else Reflect.deleteProperty(window.navigator, "clipboard");
+      if (previousExec)
+        Object.defineProperty(document, "execCommand", previousExec);
+      else Reflect.deleteProperty(document, "execCommand");
+    }
+  });
+
+  it("ignores a delayed clipboard confirmation after switching sessions", async () => {
+    const previousClipboard = Object.getOwnPropertyDescriptor(
+      navigator,
+      "clipboard",
+    );
+    let finishCopy!: () => void;
+    const writeText = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          finishCopy = resolve;
+        }),
+    );
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    try {
+      renderPage();
+      await screen.findByRole("heading", { name: "Alpha Session" });
+      fireEvent.click(
+        await screen.findByRole("button", { name: "复制 Markdown" }),
+      );
+      await waitFor(() => expect(writeText).toHaveBeenCalledOnce());
+
+      fireEvent.click(screen.getByText("Beta Session"));
+      await screen.findByRole("heading", { name: "Beta Session" });
+      const copy = await screen.findByRole("button", { name: "复制 Markdown" });
+      await act(async () => finishCopy());
+      expect(copy).not.toHaveClass("text-success-text");
+
+      fireEvent.click(screen.getByText("Alpha Session"));
+      await screen.findByRole("heading", { name: "Alpha Session" });
+      expect(
+        await screen.findByRole("button", { name: "复制 Markdown" }),
+      ).toBeEnabled();
+    } finally {
+      if (previousClipboard)
+        Object.defineProperty(navigator, "clipboard", previousClipboard);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
+  });
+
+  it("cancels a pending full-text export on session switch and allows exporting after returning", async () => {
+    const path = "/mock/export-first.jsonl";
+    const full = {
+      kind: "jsonl",
+      offset: 1,
+      len: 8000,
+      pointer: "/text",
+    } as const;
+    const pageText = "Full answer for the first session";
+    const page = {
+      text: pageText,
+      totalLen: pageText.length,
+      truncated: false,
+      contentIdentity: "fixture",
+    };
+    let finishRead!: (answer: typeof page) => void;
+    const load = vi
+      .spyOn(sessionsApi, "getBlockContent")
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finishRead = resolve;
+          }),
+      )
+      .mockResolvedValueOnce(page);
+    setSessionFixtures(
+      [
+        {
+          providerId: "codex",
+          sessionId: "first",
+          sourcePath: path,
+          lastActiveAt: 2,
+          title: "First export fixture",
+        },
+        {
+          providerId: "codex",
+          sessionId: "second",
+          sourcePath: "/mock/export-second.jsonl",
+          lastActiveAt: 1,
+          title: "Second export fixture",
+        },
+      ],
+      {
+        [`codex:${path}`]: [
+          {
+            role: "assistant",
+            content: "",
+            blocks: [
+              {
+                type: "text",
+                text: "Preview",
+                full,
+                fullSnapshot: { identity: "fixture" },
+              },
+            ],
+          },
+        ],
+        "codex:/mock/export-second.jsonl": [
+          { role: "user", content: "Second session text" },
+        ],
+      },
+    );
+    try {
+      renderPage();
+      await screen.findByRole("heading", { name: "First export fixture" });
+      const exportButton = await screen.findByRole("button", {
+        name: "导出 .md",
+      });
+      fireEvent.click(exportButton);
+      await waitFor(() => expect(load).toHaveBeenCalledOnce());
+      expect(exportButton).toBeDisabled();
+
+      fireEvent.click(screen.getByText("Second export fixture"));
+      await screen.findByRole("heading", { name: "Second export fixture" });
+      await act(async () => finishRead(page));
+      expect(getExportedMarkdownRecords()).toHaveLength(0);
+
+      fireEvent.click(screen.getByText("First export fixture"));
+      await screen.findByRole("heading", { name: "First export fixture" });
+      const returned = await screen.findByRole("button", { name: "导出 .md" });
+      expect(returned).toBeEnabled();
+      setExportSaveOutcome({ kind: "saved", path: "/mock/first.md" });
+      fireEvent.click(returned);
+      await waitFor(() => expect(getExportedMarkdownRecords()).toHaveLength(1));
+      expect(getExportedMarkdownRecords()[0].content).toContain(pageText);
+    } finally {
+      load.mockRestore();
+    }
   });
 });

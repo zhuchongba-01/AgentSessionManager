@@ -1257,18 +1257,21 @@ mod tests {
                 session_id: "sess_parent".into(),
                 source_path: "parent".into(),
                 include_project: false,
+                resume_only: false,
             },
             DeleteSessionRequest {
                 provider_id: PROVIDER_ID.into(),
                 session_id: "sess_child".into(),
                 source_path: "child".into(),
                 include_project: false,
+                resume_only: false,
             },
             DeleteSessionRequest {
                 provider_id: "pi".into(),
                 session_id: "pi_session".into(),
                 source_path: "pi".into(),
                 include_project: false,
+                resume_only: false,
             },
         ];
         let parents = HashMap::from([("sess_child".into(), "sess_parent".into())]);

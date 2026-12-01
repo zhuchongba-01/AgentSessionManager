@@ -3,9 +3,10 @@
 use serde_json::Value;
 
 use crate::session_manager::model::{
-    ContentRef, DiffFile, DiffOp, DiffSummary, EventKind, SessionBlock, SessionMessage, ToolKind,
-    ToolStatus,
+    BlockTextSnapshot, ContentRef, DiffFile, DiffOp, DiffSummary, EventKind, SessionBlock,
+    SessionMessage, ToolKind, ToolStatus,
 };
+use crate::session_manager::wire::content_identity_hex;
 
 /// 工具结果预览的最大行数
 pub const PREVIEW_LINES: usize = 12;
@@ -657,6 +658,11 @@ pub fn large_text_block(
         Some(full) => SessionBlock::Text {
             text: preview(&text).text,
             full: Some(full),
+            full_snapshot: Some(BlockTextSnapshot {
+                identity: content_identity_hex("", None, &text),
+                trim: false,
+                prefix: None,
+            }),
         },
         None => SessionBlock::text(text),
     }
@@ -667,10 +673,19 @@ pub fn summary_event_block(
     text: &str,
     full: impl FnOnce() -> Option<ContentRef>,
 ) -> SessionBlock {
-    let text = text.trim();
-    let p = preview_chars(text, EVENT_PREVIEW_CHARS);
+    summary_event_block_with_prefix(kind, text, None, full)
+}
+
+pub fn summary_event_block_with_prefix(
+    kind: EventKind,
+    text: &str,
+    prefix: Option<String>,
+    full: impl FnOnce() -> Option<ContentRef>,
+) -> SessionBlock {
+    let text = format!("{}{}", prefix.as_deref().unwrap_or_default(), text.trim());
+    let p = preview_chars(&text, EVENT_PREVIEW_CHARS);
     if !p.truncated {
-        return SessionBlock::event(kind, Some(p.text), None);
+        return SessionBlock::event(kind, Some(text), None);
     }
     match full() {
         Some(full) => SessionBlock::Event {
@@ -678,8 +693,13 @@ pub fn summary_event_block(
             text: Some(p.text),
             url: None,
             full: Some(full),
+            full_snapshot: Some(BlockTextSnapshot {
+                identity: content_identity_hex("", None, &text),
+                trim: true,
+                prefix,
+            }),
         },
-        None => SessionBlock::event(kind, Some(format!("{}…", p.text)), None),
+        None => SessionBlock::event(kind, Some(text), None),
     }
 }
 

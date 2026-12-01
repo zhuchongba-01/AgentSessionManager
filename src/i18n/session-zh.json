@@ -179,6 +179,8 @@
     "sessionIdCopied": "已复制会话 ID",
     "copySourcePath": "复制源路径",
     "continueCleanup": "继续清理",
+    "resumeCleanupMessage": "继续执行所选会话原有清理记录中的剩余步骤。",
+    "cleanupRetryFailed": "继续清理失败，请重新扫描后重试。",
     "sessionsLoadFailed": "无法读取会话列表：{{error}}",
     "retryScan": "重试扫描",
     "scanIncomplete": "扫描未完整完成：{{warnings}}",

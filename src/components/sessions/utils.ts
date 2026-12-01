@@ -313,7 +313,15 @@ export const collectSessionDescendants = (
   if (roots.length === 0) return [];
 
   const childrenByParent = new Map<string, SessionMeta[]>();
+  const activeGrokIds = new Set<string>();
   sessions.forEach((session) => {
+    if (
+      session.providerId === "grokbuild" &&
+      !session.archived &&
+      session.sourcePath
+    ) {
+      activeGrokIds.add(session.sessionId);
+    }
     const parentId = session.parentSessionId;
     if (!parentId) return;
     const key = getSessionLineageKey(session, parentId);
@@ -328,7 +336,16 @@ export const collectSessionDescendants = (
   const rootKeys = new Set(roots.map(getSessionKey));
   const visited = new Set<string>();
   const queue: string[] = [];
+  // The active Grok copy owns the lineage while an archived copy can be removed on its own.
+  const canExpand = (session: SessionMeta) =>
+    !session.cleanupPending &&
+    !(
+      session.providerId === "grokbuild" &&
+      session.archived &&
+      activeGrokIds.has(session.sessionId)
+    );
   roots.forEach((session) => {
+    if (!canExpand(session)) return;
     const key = getSessionLineageKey(session);
     // 同一个原生会话可能有多条同 ID 历史副本，visited 只记原生 ID，
     // 避免副本互相把对方当成对方的祖先而无限展开。
@@ -344,7 +361,7 @@ export const collectSessionDescendants = (
     if (!children) continue;
     children.forEach((child) => {
       const childNativeKey = getSessionLineageKey(child);
-      if (!visited.has(childNativeKey)) {
+      if (canExpand(child) && !visited.has(childNativeKey)) {
         visited.add(childNativeKey);
         queue.push(childNativeKey);
       }

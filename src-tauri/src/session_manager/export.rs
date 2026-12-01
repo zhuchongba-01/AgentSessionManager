@@ -1,5 +1,6 @@
 //! 跨平台原生「另存为」导出会话 Markdown 文件（独立 STA 线程 + 现代系统保存面板，零新增依赖）。
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// 清洗默认导出文件名，剥离各系统非法字符与路径分隔符并确保 `.md` 后缀。
@@ -92,24 +93,47 @@ fn resolve_initial_dir(default_dir: Option<&str>) -> Option<PathBuf> {
     path.is_dir().then(|| path.to_path_buf())
 }
 
-fn ensure_md_extension(path: PathBuf) -> PathBuf {
-    if path.extension().is_some() {
-        path
-    } else {
-        let mut os = path.into_os_string();
-        os.push(".md");
-        PathBuf::from(os)
-    }
+pub fn write_markdown_to_path(path: &Path, content: &str) -> Result<String, String> {
+    save_markdown_atomically(path, |file| file.write_all(content.as_bytes()))
 }
 
-pub fn write_markdown_to_path(path: &Path, content: &str) -> Result<String, String> {
+fn save_markdown_atomically(
+    path: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> Result<String, String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() && !parent.exists() {
             return Err(format!("目标目录不存在：{}", parent.display()));
         }
     }
-    std::fs::write(path, content.as_bytes())
-        .map_err(|error| format!("写入导出文件 {} 失败：{error}", path.display()))?;
+    let (destination, metadata) = match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let destination = path.canonicalize().map_err(|e| e.to_string())?;
+            let metadata = std::fs::metadata(&destination).map_err(|e| e.to_string())?;
+            (destination, Some(metadata))
+        }
+        Ok(meta) => (path.to_path_buf(), Some(meta)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (path.to_path_buf(), None),
+        Err(e) => return Err(e.to_string()),
+    };
+    let write_error = |error| format!("写入导出文件 {} 失败：{error}", path.display());
+    let Some(metadata) = metadata else {
+        super::providers::utils::atomic_create_file(&destination, write).map_err(write_error)?;
+        return Ok(path.to_string_lossy().into_owned());
+    };
+    if !metadata.is_file() {
+        return Err("导出目标不是普通文件".into());
+    }
+    let permissions = metadata.permissions();
+    if permissions.readonly() {
+        return Err("导出目标文件为只读".into());
+    }
+    super::providers::utils::atomic_write_file(&destination, |file| {
+        #[cfg(not(windows))]
+        file.set_permissions(permissions)?;
+        write(file)
+    })
+    .map_err(write_error)?;
     Ok(path.to_string_lossy().into_owned())
 }
 
@@ -125,12 +149,24 @@ pub fn save_markdown_with_dialog(
     let initial_dir = resolve_initial_dir(default_dir);
 
     let chosen = pick_save_markdown_path(owner_hwnd, &safe_filename, initial_dir.as_deref())?;
-    let Some(target) = chosen else {
-        return Ok(None);
-    };
-    let final_path = ensure_md_extension(target);
-    let saved = write_markdown_to_path(&final_path, content)?;
-    Ok(Some(saved))
+    write_picked_markdown(chosen, content)
+}
+
+fn write_picked_markdown(chosen: Option<PathBuf>, content: &str) -> Result<Option<String>, String> {
+    // The dialog's overwrite decision applies to this exact filename.
+    chosen
+        .map(|target| write_markdown_to_path(&target, content))
+        .transpose()
+}
+
+#[cfg(unix)]
+fn path_from_dialog_stdout(mut stdout: Vec<u8>) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+
+    if stdout.last() == Some(&b'\n') {
+        stdout.pop();
+    }
+    (!stdout.is_empty()).then(|| PathBuf::from(std::ffi::OsString::from_vec(stdout)))
 }
 
 #[cfg(windows)]
@@ -611,11 +647,7 @@ fn pick_save_markdown_path(
         .output()
         .map_err(|error| format!("无法调用系统保存面板：{error}"))?;
     if output.status.success() {
-        let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if chosen.is_empty() {
-            return Ok(None);
-        }
-        return Ok(Some(PathBuf::from(chosen)));
+        return Ok(path_from_dialog_stdout(output.stdout));
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
     if stderr.contains("-128") || stderr.to_ascii_lowercase().contains("canceled") {
@@ -648,8 +680,7 @@ fn pick_save_markdown_path(
         .output()
     {
         if output.status.success() {
-            let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            return Ok((!chosen.is_empty()).then(|| PathBuf::from(chosen)));
+            return Ok(path_from_dialog_stdout(output.stdout));
         }
         if output.status.code() == Some(1) {
             return Ok(None);
@@ -663,8 +694,7 @@ fn pick_save_markdown_path(
         .output()
     {
         if output.status.success() {
-            let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            return Ok((!chosen.is_empty()).then(|| PathBuf::from(chosen)));
+            return Ok(path_from_dialog_stdout(output.stdout));
         }
         if output.status.code() == Some(1) {
             return Ok(None);
@@ -700,6 +730,119 @@ mod tests {
         let saved = write_markdown_to_path(&target, body).expect("write ok");
         assert_eq!(PathBuf::from(&saved), target);
         assert_eq!(std::fs::read_to_string(&target).expect("read back"), body);
+    }
+
+    #[test]
+    fn interrupted_markdown_save_preserves_previous_file_and_removes_partial_output() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("session.md");
+        for existing in [false, true] {
+            if existing {
+                std::fs::write(&target, "previous complete export").unwrap();
+            }
+            let result = save_markdown_atomically(&target, |file| {
+                file.write_all(b"incomplete markdown")?;
+                Err(std::io::Error::other("simulated write failure"))
+            });
+            assert!(result.unwrap_err().contains("simulated write failure"));
+            assert_eq!(
+                temp.path().read_dir().unwrap().count(),
+                usize::from(existing)
+            );
+            if existing {
+                assert_eq!(
+                    std::fs::read_to_string(&target).unwrap(),
+                    "previous complete export"
+                );
+            } else {
+                assert!(!target.exists());
+            }
+        }
+        write_markdown_to_path(&target, "replacement").unwrap();
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "replacement");
+    }
+
+    #[test]
+    fn writes_only_the_path_selected_by_the_save_dialog() {
+        let temp = tempfile::tempdir().unwrap();
+        let neighbor = temp.path().join("report.md");
+        std::fs::write(&neighbor, "existing markdown").unwrap();
+        let picked = temp.path().join("report");
+        let saved = write_picked_markdown(Some(picked.clone()), "new export").unwrap();
+        assert_eq!(saved.as_deref(), picked.to_str());
+        assert_eq!(std::fs::read_to_string(picked).unwrap(), "new export");
+        assert_eq!(
+            std::fs::read_to_string(neighbor).unwrap(),
+            "existing markdown"
+        );
+    }
+
+    #[test]
+    fn new_export_does_not_replace_a_destination_created_during_the_write() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("report.md");
+        let error = save_markdown_atomically(&target, |stage| {
+            std::fs::write(&target, "created by another application")?;
+            stage.write_all(b"my markdown")
+        })
+        .unwrap_err();
+        assert!(error.contains("同名文件"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(target).unwrap(),
+            "created by another application"
+        );
+        assert_eq!(temp.path().read_dir().unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dialog_stdout_preserves_literal_filename_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let picked = path_from_dialog_stdout(b"/tmp/ report \xff \n\n".to_vec()).unwrap();
+        assert_eq!(picked.as_os_str().as_bytes(), b"/tmp/ report \xff \n");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_overwrite_preserves_locked_destination_and_overwrites_hidden_file() {
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::fs::OpenOptionsExt;
+
+        #[link(name = "Kernel32")]
+        extern "system" {
+            fn SetFileAttributesW(lpFileName: *const u16, dwFileAttributes: u32) -> i32;
+        }
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("session.md");
+        std::fs::write(&target, "previous complete export").unwrap();
+        let locked = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&target)
+            .unwrap();
+        assert!(write_markdown_to_path(&target, "new export").is_err());
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "previous complete export"
+        );
+        assert_eq!(temp.path().read_dir().unwrap().count(), 1);
+        drop(locked);
+
+        let wide: Vec<u16> = target
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        assert_ne!(
+            unsafe { SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_HIDDEN) },
+            0
+        );
+        write_markdown_to_path(&target, "new export").unwrap();
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "new export");
+        assert_eq!(temp.path().read_dir().unwrap().count(), 1);
     }
 
     #[test]
