@@ -29,7 +29,7 @@
   "operatingSystem": "Windows, Linux",
   "softwareVersion": "1.8.6",
   "url": "https://www.wallpaper26.top/",
-  "downloadUrl": "https://github.com/zhuchongba-01/AgentSessionManager/releases/latest",
+  "downloadUrl": "https://github.com/zhuchongba-01/AgentSessionManager/releases/download/v1.8.6/AgentSessionManager-Setup-v1.8.6.exe",
   "screenshot": "https://www.wallpaper26.top/main-window-light.png",
   "description": "面向 13 种本地编码 Agent 的一站式桌面会话浏览、两段式思维链阅读、SQLite FTS5 全文检索、内联 Diff 与安全清理工具。",
   "offers": {
@@ -667,7 +667,7 @@ html::-webkit-scrollbar { display: none; width: 0; height: 0; }
 
       <div class="nav-right">
         <button class="pill-btn" id="modeBtn" type="button">玄墨夜</button>
-        <a class="pill-btn solid" href="https://github.com/zhuchongba-01/AgentSessionManager/releases/latest" target="_blank" rel="noopener noreferrer">下载</a>
+        <a class="pill-btn solid" data-direct-download href="https://github.com/zhuchongba-01/AgentSessionManager/releases/download/v1.8.6/AgentSessionManager-Setup-v1.8.6.exe" download="AgentSessionManager-Setup-v1.8.6.exe">下载</a>
       </div>
     </div>
   </header>
@@ -683,7 +683,7 @@ html::-webkit-scrollbar { display: none; width: 0; height: 0; }
         原生只读解析 Codex、Claude Code、Gemini CLI 等 13 种本地编码 Agent 会话。将散落磁盘的 JSONL 与 SQLite，还原为安静、清晰、可毫秒检索的阅读案头。
       </p>
       <div class="cta-group">
-        <a class="cta cta-dark" href="https://github.com/zhuchongba-01/AgentSessionManager/releases/latest" target="_blank" rel="noopener noreferrer">下载桌面端安装包</a>
+        <a class="cta cta-dark" data-direct-download href="https://github.com/zhuchongba-01/AgentSessionManager/releases/download/v1.8.6/AgentSessionManager-Setup-v1.8.6.exe" download="AgentSessionManager-Setup-v1.8.6.exe">下载桌面端安装包</a>
         <a class="cta cta-glass" href="./demo/" target="_blank" rel="noopener noreferrer">进入 1:1 在线体验 ↗</a>
       </div>
       <div class="hero-meta">
@@ -781,7 +781,7 @@ html::-webkit-scrollbar { display: none; width: 0; height: 0; }
       <h2>即刻拥有安静的本地阅读案头。</h2>
       <p>免费开源，支持 Windows x64 安装程序与 Linux amd64 AppImage / deb 发行包。</p>
       <div class="cta-group">
-        <a class="cta cta-dark" href="https://github.com/zhuchongba-01/AgentSessionManager/releases/latest" target="_blank" rel="noopener noreferrer">前往 GitHub Releases 下载</a>
+        <a class="cta cta-dark" data-direct-download href="https://github.com/zhuchongba-01/AgentSessionManager/releases/download/v1.8.6/AgentSessionManager-Setup-v1.8.6.exe" download="AgentSessionManager-Setup-v1.8.6.exe">立即下载 Windows 安装包</a>
         <a class="cta cta-glass" href="./demo/" target="_blank" rel="noopener noreferrer">前往 1:1 在线体验 ↗</a>
       </div>
     </section>
@@ -1410,6 +1410,28 @@ html::-webkit-scrollbar { display: none; width: 0; height: 0; }
   window.addEventListener("pointercancel", stopDrag);
 
   update();
+})();
+</script>
+<script>
+(function () {
+  var links = document.querySelectorAll('a[data-direct-download]');
+  if (!links.length || typeof fetch !== 'function') return;
+  fetch('https://api.github.com/repos/zhuchongba-01/AgentSessionManager/releases/latest', {
+    headers: { Accept: 'application/vnd.github+json' }
+  })
+    .then(function (r) { return r.ok ? r.json() : null; })
+    .then(function (rel) {
+      if (!rel || !Array.isArray(rel.assets)) return;
+      var exe = rel.assets.find(function (a) {
+        return a && typeof a.name === 'string' && /\.exe$/i.test(a.name) && a.browser_download_url;
+      });
+      if (!exe) return;
+      links.forEach(function (el) {
+        el.setAttribute('href', exe.browser_download_url);
+        el.setAttribute('download', exe.name);
+      });
+    })
+    .catch(function () {});
 })();
 </script>
 </body>
