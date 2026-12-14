@@ -596,6 +596,7 @@ fn project_dir_for(source: &ValidatedSource) -> Option<PathBuf> {
         "codebuddy" => super::providers::codebuddy::scan_sessions(),
         "kimi" => super::providers::kimi::scan_sessions(),
         "openclaw" => super::providers::openclaw::scan_sessions(),
+        "antigravity" => super::providers::antigravity::scan_sessions(),
         _ => return None,
     };
     let project = sessions

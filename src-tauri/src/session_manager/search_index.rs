@@ -545,7 +545,22 @@ pub struct SessionIndex {
 
 impl SessionIndex {
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
+        // 上一次「关闭正文检索」时文件被占用、没能删掉：这次打开必须先补删，
+        // 否则会直接复用一份用户以为已经不存在的索引。
+        let marker = index_deletion_marker(path);
+        if marker.exists() {
+            remove_index_files(path).map_err(|error| {
+                rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
+                    Some(format!("待清理的正文索引仍被占用：{error}")),
+                )
+            })?;
+            let _ = fs::remove_file(&marker);
+        }
         let mut conn = Connection::open(path)?;
+        // 建库/重建时后台线程在写、搜索请求在读：写连接必须等锁，不能一撞 BUSY
+        // 就整批失败。
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if version != 0 && version != INDEX_VERSION {
             drop(conn);
@@ -751,8 +766,18 @@ impl SessionIndex {
     }
 
     pub fn checkpoint(&self) -> rusqlite::Result<()> {
-        self.conn
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+        // PRAGMA wal_checkpoint 返回 (busy, log, checkpointed)。busy=1 表示这一轮
+        // 没能截断（有并发读或别的连接占着 WAL），当成功会让 WAL 一直涨。
+        let busy: i64 = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+        if busy != 0 {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                Some("wal_checkpoint 未能截断 WAL（有并发读取）".into()),
+            ));
+        }
+        Ok(())
     }
 
     pub fn optimize_and_checkpoint(&self) -> rusqlite::Result<()> {
@@ -1031,6 +1056,12 @@ fn is_corruption(error: &rusqlite::Error) -> bool {
 
 fn remove_index_files(path: &Path) -> std::io::Result<()> {
     remove_index_files_with(path, |target| fs::remove_file(target))
+}
+
+/// 「关闭检索时没能删掉索引」的待清理标记。存在它就表示磁盘上那份索引已经作废，
+/// 下次打开前必须先删掉。
+fn index_deletion_marker(path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.delete-pending", path.display()))
 }
 
 fn remove_index_files_with(
@@ -1312,6 +1343,11 @@ impl IndexRuntime {
         let mut guard = lock_mutex(&self.slot);
         *guard = None;
         let remove_res = remove_index_files(path);
+        if remove_res.is_err() {
+            // 文件被别的句柄占着（另一个实例、杀软、崩溃残留）时留个标记，
+            // 让下一次 open 先补删，而不是静默复用这份索引。
+            let _ = fs::write(index_deletion_marker(path), b"");
+        }
         *lock_mutex(&self.status) = IndexStatus::default();
         remove_res.map_err(|e| format!("清理会话正文索引文件失败: {e}"))
     }

@@ -249,6 +249,7 @@ export const getAgentReaderStyle = (
     case "codex":
       return AGENT_READER_STYLES.codex;
     case "gemini":
+    case "antigravity":
       return AGENT_READER_STYLES.gemini;
     case "opencode":
     case "zcode":

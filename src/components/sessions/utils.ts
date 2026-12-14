@@ -189,6 +189,7 @@ export const getProviderLabel = (
     codebuddy: "CodeBuddy",
     kimi: "Kimi CLI",
     openclaw: "OpenClaw",
+    antigravity: "Antigravity",
   };
   const key = `apps.${normalized}`;
   const translated = t(key);
@@ -599,6 +600,7 @@ export const SESSION_APP_IDS = [
   "zcode",
   "pi",
   "openclaw",
+  "antigravity",
   "deepseek",
   "workbuddy",
   "codebuddy",

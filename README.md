@@ -4,9 +4,9 @@
 
 # Agent会话管理
 
-**面向 13 种本地编码 Agent 的一站式桌面会话浏览、结构化阅读、全文检索与安全清理工具**
+**面向 14 种本地编码 Agent 的一站式桌面会话浏览、结构化阅读、全文检索与安全清理工具**
 
-<sub>Standalone desktop session manager for local coding agents — browse, full-text search, inspect chain-of-thought & diffs, export Markdown, and safely clean up Codex, Claude Code, Gemini CLI, GitHub Copilot, DeepSeek Harness, WorkBuddy, CodeBuddy, Kimi CLI, OpenClaw, OpenCode, ZCode, Pi and Grok Build sessions on Windows and Linux.</sub>
+<sub>Standalone desktop session manager for local coding agents — browse, full-text search, inspect chain-of-thought & diffs, export Markdown, and safely clean up Codex, Claude Code, Gemini CLI, GitHub Copilot, DeepSeek Harness, WorkBuddy, CodeBuddy, Kimi CLI, OpenClaw, Antigravity, OpenCode, ZCode, Pi and Grok Build sessions on Windows and Linux.</sub>
 
 [![Release](https://img.shields.io/github/v/release/zhuchongba-01/AgentSessionManager?style=flat-square)](https://github.com/zhuchongba-01/AgentSessionManager/releases)
 [![Website](https://img.shields.io/badge/%E9%A1%B9%E7%9B%AE%E5%AE%98%E7%BD%91-wallpaper26.top-8b5bff?style=flat-square)](https://www.wallpaper26.top/)
@@ -36,7 +36,7 @@
 
 ## ✨ 主要特性
 
-- 🔍 **十三种编码 Agent，一站式纳管**：原生解析 **Codex、Claude Code、Gemini CLI、GitHub Copilot、DeepSeek Harness、WorkBuddy、CodeBuddy、Kimi CLI、OpenClaw、OpenCode、ZCode、Pi、Grok Build** 的本地会话记录、父子代理谱系与项目目录绑定。
+- 🔍 **十四种编码 Agent，一站式纳管**：原生解析 **Codex、Claude Code、Gemini CLI、GitHub Copilot、DeepSeek Harness、WorkBuddy、CodeBuddy、Kimi CLI、OpenClaw、Antigravity、OpenCode、ZCode、Pi、Grok Build** 的本地会话记录、父子代理谱系与项目目录绑定。
 - 🧠 **两段式思维链与结构化阅读引擎**：
   - 按各 Agent 原生视觉风格呈现推理块（`✻ 思考中…` / `• 推理` / `✦ 想法` / `Thought` / `Thinking…`），默认单行展示摘要、字数与耗时，点击展开预览并可经 `ContentRef` 按需分页拉取最高 2 MB 完整推理正文；加密推理块静态标识「思考内容不可见」。
   - 顶栏 **`全部 | 对话 | 改动`** 三态视图与会话内搜索、Markdown 复制及 `.md` 导出全链路联动（切至 `对话` 一键呈现纯净问答，切至 `改动` 聚焦代码修改清单）。
@@ -56,10 +56,10 @@
 
 ```mermaid
 flowchart LR
-  subgraph Agents["13 种本地 Agent 原始存储（只读解析，零格式侵入）"]
+  subgraph Agents["14 种本地 Agent 原始存储（只读解析，零格式侵入）"]
     A1["Claude Code / WorkBuddy / CodeBuddy<br/>JSONL · SQLite · Rollback 边车"]
     A2["Codex / Grok Build / DeepSeek<br/>Rollout JSONL · Zstd · SQLite"]
-    A3["OpenCode / ZCode / Pi / OpenClaw<br/>SQLite WAL · DAG · JSON"]
+    A3["OpenCode / ZCode / Pi / OpenClaw / Antigravity<br/>SQLite WAL · DAG · JSON · protobuf"]
     A4["Gemini CLI / Copilot / Kimi<br/>Chats JSONL · Events · Wire"]
   end
 
@@ -92,7 +92,7 @@ flowchart LR
 ## 🗂️ 支持的 Agent 与会话位置
 
 <details open>
-<summary><b>查看全部 13 种 Agent 的本地扫描路径与环境变量覆盖规则</b> <sub>（点击折叠 / 展开）</sub></summary>
+<summary><b>查看全部 14 种 Agent 的本地扫描路径与环境变量覆盖规则</b> <sub>（点击折叠 / 展开）</sub></summary>
 
 | Agent | 会话数据位置与环境变量覆盖 |
 | --- | --- |
@@ -105,6 +105,7 @@ flowchart LR
 | **CodeBuddy CLI** | `~/.codebuddy/projects`（含 DAG 消息链与 `.file-rollback.ndjson` 边车），可用 `CODEBUDDY_CONFIG_DIR` 覆盖 |
 | **Kimi CLI** | `~/.kimi/sessions`、`~/.kimi-code/sessions`（`state.json`、`context.jsonl` 与 `wire.jsonl`），可用 `KIMI_SHARE_DIR`、`KIMI_CODE_HOME` 覆盖 |
 | **OpenClaw** | `~/.openclaw/agents/<agent>/sessions`（含 `sessions.json` 索引），可用 `OPENCLAW_STATE_DIR` 覆盖 |
+| **Antigravity** | `~/.gemini/antigravity`（`conversation_summaries.db` 会话索引 + `conversations/<id>.db` 单会话 SQLite，`steps.step_payload` 为 protobuf），可用 `ANTIGRAVITY_HOME` 覆盖 |
 | **OpenCode** | `~/.local/share/opencode`（兼容 2.0+ `session_v2`、v1 SQLite 与旧版 JSON；遵循 `XDG_DATA_HOME`、`OPENCODE_DB`） |
 | **ZCode** | `~/.zcode/cli/db/db.sqlite`、`~/.zcode/v2/tasks-index.sqlite`，可用 `ZCODE_DATA_BASE_DIR`、`ZCODE_STORAGE_DIR` 覆盖 |
 | **Pi** | `~/.pi/agent`（`sessions/`，兼容 `@mariozechner` 与 `@earendil-works` 分支），可用 `PI_CODING_AGENT_DIR`、`PI_CODING_AGENT_SESSION_DIR` 覆盖 |

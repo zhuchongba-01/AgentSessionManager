@@ -43,17 +43,20 @@ describe("AppLaunchSplash", () => {
       "is-revealing",
     );
 
+    rerender(<SplashHarness isSettled={true} />);
     act(() => {
       vi.advanceTimersByTime(500);
     });
     expect(screen.getByTestId("phase")).toHaveTextContent("veiled");
 
-    rerender(<SplashHarness isSettled={true} />);
+    act(() => {
+      vi.advanceTimersByTime(260);
+    });
     expect(screen.getByTestId("phase")).toHaveTextContent("revealing");
     expect(screen.getByTestId("app-launch-splash")).toHaveClass("is-revealing");
 
     act(() => {
-      vi.advanceTimersByTime(700);
+      vi.advanceTimersByTime(860);
     });
     expect(screen.getByTestId("phase")).toHaveTextContent("done");
     expect(screen.queryByTestId("app-launch-splash")).not.toBeInTheDocument();
@@ -67,7 +70,7 @@ describe("AppLaunchSplash", () => {
     expect(screen.getByTestId("phase")).toHaveTextContent("revealing");
 
     act(() => {
-      vi.advanceTimersByTime(700);
+      vi.advanceTimersByTime(860);
     });
     expect(screen.getByTestId("phase")).toHaveTextContent("done");
   });

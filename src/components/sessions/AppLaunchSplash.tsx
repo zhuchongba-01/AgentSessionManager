@@ -4,9 +4,9 @@ import { cn } from "@/lib/utils";
 
 export type SplashPhase = "veiled" | "revealing" | "done";
 
-const MIN_SPLASH_HOLD_MS = 480;
+const MIN_SPLASH_HOLD_MS = 750;
 const MAX_SPLASH_HOLD_MS = 2400;
-const SPLASH_REVEAL_MS = 680;
+const SPLASH_REVEAL_MS = 850;
 
 interface useAppLaunchSplashOptions {
   isSettled: boolean;

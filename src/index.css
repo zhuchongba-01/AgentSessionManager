@@ -2288,7 +2288,7 @@ html.dark {
 
 .asm-workspace.is-splash-revealing {
   transform: scale(1);
-  transition: transform 720ms cubic-bezier(0.16, 1, 0.3, 1);
+  transition: transform 880ms cubic-bezier(0.25, 0.9, 0.35, 1);
 }
 
 @keyframes asmLaunchMeshFloatA {
@@ -2345,9 +2345,9 @@ html.dark {
   -webkit-backdrop-filter: blur(0px) saturate(1);
   pointer-events: none;
   transition:
-    opacity 660ms cubic-bezier(0.22, 1, 0.36, 1),
-    backdrop-filter 660ms ease,
-    -webkit-backdrop-filter 660ms ease;
+    opacity 840ms cubic-bezier(0.25, 0.9, 0.35, 1),
+    backdrop-filter 840ms cubic-bezier(0.25, 0.9, 0.35, 1),
+    -webkit-backdrop-filter 840ms cubic-bezier(0.25, 0.9, 0.35, 1);
 }
 
 .asm-launch-drag-strip {
@@ -2398,8 +2398,8 @@ html.dark {
   filter: drop-shadow(0 14px 28px hsl(224 35% 10% / 0.14))
     drop-shadow(0 3px 8px hsl(224 30% 10% / 0.08));
   transition:
-    transform 660ms cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 540ms ease;
+    transform 840ms cubic-bezier(0.25, 0.9, 0.35, 1),
+    opacity 720ms cubic-bezier(0.25, 0.9, 0.35, 1);
 }
 
 .asm-launch-splash.is-revealing .asm-launch-emblem {
@@ -2425,7 +2425,7 @@ html.dark {
     hsl(0 0% 100% / 0.68),
     transparent
   );
-  animation: asmLaunchSheenSweep 2.1s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  animation: asmLaunchSheenSweep 1.45s cubic-bezier(0.4, 0, 0.2, 1) infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {

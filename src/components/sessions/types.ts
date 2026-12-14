@@ -10,6 +10,7 @@ export type ProviderFilter =
   | "codebuddy"
   | "kimi"
   | "openclaw"
+  | "antigravity"
   | "opencode"
   | "zcode"
   | "pi";
@@ -49,6 +50,7 @@ export const PROVIDER_FILTER_ORDER = [
   "codebuddy",
   "kimi",
   "openclaw",
+  "antigravity",
   "opencode",
   "zcode",
   "pi",

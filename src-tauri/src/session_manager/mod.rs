@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use providers::{
-    claude, codebuddy, codex, copilot, deepseek, gemini, grokbuild, kimi, openclaw, opencode, pi,
-    workbuddy, zcode,
+    antigravity, claude, codebuddy, codex, copilot, deepseek, gemini, grokbuild, kimi, openclaw,
+    opencode, pi, workbuddy, zcode,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -114,24 +114,48 @@ pub fn scan_sessions() -> Vec<SessionMeta> {
 
 type ProviderScanFn = fn() -> Vec<SessionMeta>;
 
+/// 支持的 Agent 全集（新增 provider 时要同时接进扫描表、正文分发、根目录、
+/// 删除预检与清理日志的已知列表）。这里只给一致性测试当基准，保证「漏接一处」
+/// 会在 `cargo test` 里失败，而不是等用户点开某个 Agent 才发现它永远没有会话。
+#[cfg(test)]
+pub(crate) const PROVIDER_IDS: &[&str] = &[
+    "antigravity",
+    "claude",
+    "codebuddy",
+    "codex",
+    "copilot",
+    "deepseek",
+    "gemini",
+    "grokbuild",
+    "kimi",
+    "openclaw",
+    "opencode",
+    "pi",
+    "workbuddy",
+    "zcode",
+];
+
+/// 扫描线程的任务表：provider id 与它的扫描函数。
+const SCAN_PROVIDERS: &[(&str, ProviderScanFn)] = &[
+    ("codex", codex::scan_sessions),
+    ("claude", claude::scan_sessions),
+    ("gemini", gemini::scan_sessions),
+    ("copilot", copilot::scan_sessions),
+    ("opencode", opencode::scan_sessions),
+    ("grokbuild", grokbuild::scan_sessions),
+    ("pi", pi::scan_sessions),
+    ("zcode", zcode::scan_sessions),
+    ("deepseek", deepseek::scan_sessions),
+    ("workbuddy", workbuddy::scan_sessions),
+    ("codebuddy", codebuddy::scan_sessions),
+    ("kimi", kimi::scan_sessions),
+    ("openclaw", openclaw::scan_sessions),
+    ("antigravity", antigravity::scan_sessions),
+];
+
 fn scan_report() -> SessionScanReport {
     let results = std::thread::scope(|s| {
-        let specs: &[(&str, ProviderScanFn)] = &[
-            ("codex", codex::scan_sessions),
-            ("claude", claude::scan_sessions),
-            ("gemini", gemini::scan_sessions),
-            ("copilot", copilot::scan_sessions),
-            ("opencode", opencode::scan_sessions),
-            ("grokbuild", grokbuild::scan_sessions),
-            ("pi", pi::scan_sessions),
-            ("zcode", zcode::scan_sessions),
-            ("deepseek", deepseek::scan_sessions),
-            ("workbuddy", workbuddy::scan_sessions),
-            ("codebuddy", codebuddy::scan_sessions),
-            ("kimi", kimi::scan_sessions),
-            ("openclaw", openclaw::scan_sessions),
-        ];
-        let handles: Vec<_> = specs
+        let handles: Vec<_> = SCAN_PROVIDERS
             .iter()
             .map(|&(name, scan_fn)| {
                 s.spawn(move || providers::utils::scan_with_diagnostics(name, scan_fn))
@@ -269,7 +293,14 @@ fn validated_file_source(provider_id: &str, source_path: &str) -> Result<PathBuf
     };
     if matches!(
         provider_id,
-        "pi" | "claude" | "workbuddy" | "gemini" | "copilot" | "codebuddy" | "kimi" | "openclaw"
+        "pi" | "claude"
+            | "workbuddy"
+            | "gemini"
+            | "copilot"
+            | "codebuddy"
+            | "kimi"
+            | "openclaw"
+            | "antigravity"
     ) {
         let raw_meta = std::fs::symlink_metadata(&physical)
             .map_err(|_| format!("session source not found: {}", physical.display()))?;
@@ -318,6 +349,9 @@ pub fn search_messages(messages: &[SessionMessage], query: &str) -> Vec<usize> {
         .collect()
 }
 
+/// 按文件路径分发正文解析。只覆盖「正文就是一个文件」的 provider：SQLite 引用
+/// （`sqlite:` / `sqlite-zcode:` / `sqlite-workbuddy:`）由 [`load_transcript`] 的
+/// SQLite 分支直接调用对应 provider，不经过这里。
 fn dispatch_messages(provider_id: &str, path: &Path) -> Result<Vec<SessionMessage>, String> {
     match provider_id {
         "codex" => codex::load_messages(path),
@@ -332,6 +366,7 @@ fn dispatch_messages(provider_id: &str, path: &Path) -> Result<Vec<SessionMessag
         "codebuddy" => codebuddy::load_messages(path),
         "kimi" => kimi::load_messages(path),
         "openclaw" => openclaw::load_messages(path),
+        "antigravity" => antigravity::load_messages(path),
         _ => Err(format!("Unsupported provider: {provider_id}")),
     }
 }
@@ -357,6 +392,7 @@ fn transcript_cache_sources(provider_id: &str, path: &Path) -> Option<cache::Tra
         "codebuddy" => codebuddy::transcript_sources(path).ok(),
         "kimi" => kimi::transcript_sources(path).ok(),
         "openclaw" => openclaw::transcript_sources(path).ok(),
+        "antigravity" => antigravity::transcript_sources(path).ok(),
         "grokbuild" => grokbuild::transcript_sources(path).ok(),
         // 链解析失败时不缓存，交给正文读取去报真正的错误
         "codex" => codex::transcript_sources(path).ok(),
@@ -793,6 +829,14 @@ fn preflight_deletion(plan: &[SessionMeta]) -> Result<(), String> {
             .ok_or("OpenClaw 会话根目录不存在")?;
         openclaw::preflight_delete(&root, path, &item.session_id)?;
     }
+    for item in plan.iter().filter(|item| item.provider_id == "antigravity") {
+        let path = Path::new(item.source_path.as_deref().ok_or("缺少会话路径")?);
+        let root = provider_roots("antigravity")?
+            .into_iter()
+            .find(|root| root.exists())
+            .ok_or("Antigravity 会话根目录不存在")?;
+        antigravity::preflight_delete(&root, path, &item.session_id)?;
+    }
     Ok(())
 }
 
@@ -937,6 +981,11 @@ fn delete_snapshot_source(
 ) -> Result<bool, String> {
     let pending = selected.is_some_and(|item| item.cleanup_pending);
     let residual = selected.is_some_and(|item| item.residual);
+    // Antigravity 的残留条目可能只剩索引行（会话库已删），仍要允许走到 provider
+    // 里清理索引，因此不参与下面「文件必须存在」的判断。
+    if provider == "antigravity" {
+        return delete().map(|removed| removed || pending || residual);
+    }
     if matches!(provider, "codex" | "pi" | "deepseek")
         && residual
         && !pending
@@ -1167,6 +1216,19 @@ fn delete_session_with_roots(
         return grokbuild::delete_session_in_roots(roots, source_path, session_id);
     }
 
+    // Antigravity 的会话库固定是 `<root>/conversations/<id>.db`：索引行残留时文件
+    // 可能已经不在了，所以不能拿 `canonicalize(source)` 判断归属（不存在的路径根本
+    // 解析不了，Windows 上解析出来的还会带 `\\?\` 前缀）。这里只确认根可解析，
+    // 布局判断交给 provider 的规范化词法比较。
+    if provider_id == "antigravity" {
+        let root = roots
+            .iter()
+            .find(|root| root.exists())
+            .ok_or("Antigravity 会话根目录不存在")?;
+        canonicalize_existing_path(root, "session root")?;
+        return antigravity::delete_session(root, source_path, session_id);
+    }
+
     // A DeepSeek cleanup retry may already have removed the transcript after
     // updating workspace.json, while its projection cache still needs work.
     // Its provider validates the complete lexical layout (including symlinked
@@ -1334,6 +1396,7 @@ fn provider_roots(provider_id: &str) -> Result<Vec<PathBuf>, String> {
         "codebuddy" => codebuddy::session_roots(),
         "kimi" => kimi::session_roots(),
         "openclaw" => openclaw::session_roots(),
+        "antigravity" => antigravity::session_roots(),
         _ => return Err(format!("Unsupported provider: {provider_id}")),
     };
 
@@ -2153,6 +2216,46 @@ mod tests {
                 &unc_roots
             )
             .is_ok());
+        }
+    }
+
+    #[test]
+    fn every_supported_provider_is_wired_into_scan_dispatch_and_roots() {
+        let registered: std::collections::HashSet<&str> =
+            SCAN_PROVIDERS.iter().map(|(id, _)| *id).collect();
+        assert_eq!(
+            registered.len(),
+            SCAN_PROVIDERS.len(),
+            "扫描表里有重复的 provider id"
+        );
+        let probe = Path::new("wired-probe-missing-file");
+        for id in PROVIDER_IDS {
+            assert!(
+                registered.contains(id),
+                "{id} 不在扫描注册表 SCAN_PROVIDERS 里"
+            );
+            // zcode 只有 `sqlite-zcode:` 引用形态，正文走 load_transcript 的 SQLite
+            // 分支，不经过按文件路径分发的 dispatch_messages。
+            if *id != "zcode" {
+                // 未接线的 provider 会在这里返回 "Unsupported provider"；接线之后
+                // 探针文件不存在只会报读不到文件，那种错误不影响判断。
+                if let Err(error) = dispatch_messages(id, probe) {
+                    assert!(
+                        !error.contains("Unsupported provider"),
+                        "{id} 未接入 dispatch_messages：{error}"
+                    );
+                }
+            }
+            if let Err(error) = provider_roots(id) {
+                assert!(
+                    !error.contains("Unsupported provider"),
+                    "{id} 未接入 provider_roots：{error}"
+                );
+            }
+            assert!(
+                deletion::KNOWN_PROVIDERS.contains(id),
+                "{id} 不在 deletion::KNOWN_PROVIDERS 里，清理日志会退化成旧路径"
+            );
         }
     }
 

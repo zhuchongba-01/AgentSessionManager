@@ -11,6 +11,7 @@ import workbuddyIcon from "@/icons/extracted/workbuddy.svg?url";
 import codebuddyIcon from "@/icons/extracted/codebuddy.svg?url";
 import kimiIcon from "@/icons/extracted/kimi.svg?url";
 import openclawIcon from "@/icons/extracted/openclaw.svg?url";
+import antigravityIcon from "@/icons/extracted/antigravity.png?url";
 import { cn } from "@/lib/utils";
 
 const icons: Record<string, string> = {
@@ -29,6 +30,7 @@ const icons: Record<string, string> = {
   codebuddy: codebuddyIcon,
   kimi: kimiIcon,
   openclaw: openclawIcon,
+  antigravity: antigravityIcon,
 };
 
 // 纯黑的单色 logo：亮色主题直接用，暗色主题由 CSS 反色成白，
@@ -52,6 +54,7 @@ const opticalScale: Record<string, number> = {
   codebuddy: 1.0,
   kimi: 1.0,
   openclaw: 1.08,
+  antigravity: 1.0,
 };
 
 export function AgentIcon({

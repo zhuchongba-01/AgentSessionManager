@@ -39,7 +39,7 @@ struct PendingDeletion {
 
 type IndexSources = Vec<(String, String)>;
 
-const KNOWN_PROVIDERS: &[&str] = &[
+pub(crate) const KNOWN_PROVIDERS: &[&str] = &[
     "codex",
     "claude",
     "gemini",
@@ -53,6 +53,7 @@ const KNOWN_PROVIDERS: &[&str] = &[
     "codebuddy",
     "kimi",
     "openclaw",
+    "antigravity",
 ];
 
 #[cfg(test)]
@@ -1289,6 +1290,34 @@ fn match_discovered_process(proc: &DiscoveredProcess, provider: &str) -> Option<
         return Some(ProcessMatch::Direct);
     }
 
+    if provider == "antigravity"
+        && (proc
+            .exe_path
+            .as_deref()
+            .is_some_and(is_language_server_executable)
+            || is_language_server_executable(&proc.name))
+    {
+        let has_antigravity_hint = proc.argv.as_deref().is_some_and(|args| {
+            args.iter()
+                .any(|arg| arg.to_ascii_lowercase().contains("antigravity"))
+        }) || proc
+            .command_line
+            .as_deref()
+            .is_some_and(|cmd| cmd.to_ascii_lowercase().contains("antigravity"));
+        let missing_identity = proc
+            .exe_path
+            .as_deref()
+            .is_none_or(|exe| exe.trim().is_empty())
+            && proc.argv.as_deref().is_none_or(|args| args.is_empty())
+            && proc
+                .command_line
+                .as_deref()
+                .is_none_or(|cmd| cmd.trim().is_empty());
+        if has_antigravity_hint || missing_identity {
+            return Some(ProcessMatch::Direct);
+        }
+    }
+
     let runtime_candidate = proc
         .exe_path
         .as_deref()
@@ -1673,8 +1702,28 @@ fn process_matches(executable: &str, provider: &str) -> bool {
         "openclaw" => {
             matches_alias(name, &["openclaw", "openclaw-gateway"]) || name.starts_with("openclaw-")
         }
+        // Antigravity 是 Electron 桌面版：主进程是 `Antigravity.exe`，另有平台后缀的
+        // `language_server*` 侧车在写会话库；仅匹配路径含 `antigravity` 的侧车，避免误伤其他 IDE。
+        "antigravity" => {
+            matches_alias(name, &["antigravity"])
+                || name.starts_with("antigravity-")
+                || (is_language_server_name(name) && lower_exec.contains("antigravity"))
+        }
         _ => false,
     }
+}
+
+fn is_language_server_name(name: &str) -> bool {
+    name == "language_server"
+        || name.starts_with("language_server_")
+        || name.starts_with("language_server-")
+}
+
+fn is_language_server_executable(executable: &str) -> bool {
+    let lower_exec = executable.to_ascii_lowercase();
+    let raw_name = lower_exec.rsplit(['/', '\\']).next().unwrap_or(&lower_exec);
+    let name = raw_name.strip_suffix(".exe").unwrap_or(raw_name);
+    is_language_server_name(name)
 }
 
 fn split_command_args(input: &str) -> Vec<String> {
@@ -3516,6 +3565,74 @@ mod tests {
             Some("node /Users/workbuddy/webapp/server.js"),
             "workbuddy"
         ));
+    }
+
+    #[test]
+    fn antigravity_process_guard_matches_sidecar_without_false_positives() {
+        for executable in [
+            "Antigravity.exe",
+            "antigravity",
+            "antigravity-helper",
+            r"C:\Users\alice\AppData\Local\Programs\Antigravity\Antigravity.exe",
+            r"C:\Users\alice\AppData\Local\Programs\Antigravity\resources\app\extensions\antigravity\bin\language_server_windows_x64.exe",
+            "/opt/antigravity/bin/language_server_linux_x64",
+        ] {
+            assert!(process_matches(executable, "antigravity"), "{executable}");
+        }
+
+        for unrelated in [
+            "language_server.exe",
+            "language_server_windows_x64.exe",
+            r"C:\Program Files\Windsurf\bin\language_server_windows_x64.exe",
+            "/usr/local/bin/language_server",
+            "Code.exe",
+        ] {
+            assert!(!process_matches(unrelated, "antigravity"), "{unrelated}");
+        }
+
+        let windsurf_sidecar = DiscoveredProcess {
+            pid: 1001,
+            name: "language_server_windows_x64.exe".into(),
+            exe_path: Some(r"C:\Program Files\Windsurf\bin\language_server_windows_x64.exe".into()),
+            command_line: Some("language_server_windows_x64.exe --ide_name windsurf".into()),
+            argv: None,
+        };
+        assert!(match_discovered_process(&windsurf_sidecar, "antigravity").is_none());
+
+        let custom_dir_antigravity_sidecar = DiscoveredProcess {
+            pid: 1002,
+            name: "language_server_windows_x64.exe".into(),
+            exe_path: Some(r"D:\IDE\bin\language_server_windows_x64.exe".into()),
+            command_line: Some("language_server_windows_x64.exe --app_data_dir antigravity".into()),
+            argv: None,
+        };
+        assert!(matches!(
+            match_discovered_process(&custom_dir_antigravity_sidecar, "antigravity"),
+            Some(ProcessMatch::Direct)
+        ));
+
+        let opaque_sidecar = DiscoveredProcess {
+            pid: 1003,
+            name: "language_server_windows_x64.exe".into(),
+            exe_path: None,
+            command_line: None,
+            argv: None,
+        };
+        assert!(matches!(
+            match_discovered_process(&opaque_sidecar, "antigravity"),
+            Some(ProcessMatch::Direct)
+        ));
+
+        let known_other_sidecar_without_path = DiscoveredProcess {
+            pid: 1004,
+            name: "language_server_windows_x64.exe".into(),
+            exe_path: None,
+            command_line: Some("language_server_windows_x64.exe --ide_name windsurf".into()),
+            argv: None,
+        };
+        assert!(
+            match_discovered_process(&known_other_sidecar_without_path, "antigravity").is_none()
+        );
     }
 
     #[test]

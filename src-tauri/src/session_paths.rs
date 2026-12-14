@@ -548,6 +548,12 @@ pub fn openclaw_state_dir() -> PathBuf {
     configured_dir("OPENCLAW_STATE_DIR").unwrap_or_else(|| home_dir().join(".openclaw"))
 }
 
+/// Antigravity 桌面版把会话库放在 Gemini 配置目录下的 `antigravity` 子目录。
+pub fn antigravity_home() -> PathBuf {
+    configured_dir("ANTIGRAVITY_HOME")
+        .unwrap_or_else(|| home_dir().join(".gemini").join("antigravity"))
+}
+
 pub fn workbuddy_homes() -> Vec<PathBuf> {
     if let Some(dir) = configured_dir("WORKBUDDY_HOME") {
         return vec![dir];
